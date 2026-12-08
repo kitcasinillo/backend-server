@@ -123,7 +123,7 @@ function generateSeekerEmail(data) {
 function generateWelcomeSeekerEmail(data) {
   const name = data.name || data.seekerName || 'Seeker';
   const email = data.email || '';
-  const dashboardUrl = process.env.SEEKER_APP_URL || 'https://ultrahealers.com/dashboard';
+  const dashboardUrl = (data.dashboardUrl && String(data.dashboardUrl).trim()) || process.env.SEEKER_APP_URL || 'https://ultrahealers.com/dashboard';
 
   if (data.customBody) {
     const renderedText = renderTemplate(data.customBody, { name, email, dashboardUrl });
@@ -207,7 +207,7 @@ function generateWelcomeSeekerEmail(data) {
 function generateWelcomeHealerEmail(data) {
   const name = data.name || data.healerName || 'Practitioner';
   const email = data.email || '';
-  const dashboardUrl = process.env.HEALER_APP_URL || 'https://ultrahealers.com/healer/dashboard';
+  const dashboardUrl = (data.dashboardUrl && String(data.dashboardUrl).trim()) || process.env.HEALER_APP_URL || 'https://ultrahealers.com/healer/dashboard';
 
   if (data.customBody) {
     const renderedText = renderTemplate(data.customBody, { name, email, dashboardUrl });
@@ -333,7 +333,7 @@ https://ultrahealers.com`;
 function generateWelcomeSeekerText(data) {
   const name = data.name || data.seekerName || 'Seeker';
   const email = data.email || '';
-  const dashboardUrl = process.env.SEEKER_APP_URL || 'https://ultrahealers.com/dashboard';
+  const dashboardUrl = (data.dashboardUrl && String(data.dashboardUrl).trim()) || process.env.SEEKER_APP_URL || 'https://ultrahealers.com/dashboard';
 
   if (data.customBody) {
     return renderTemplate(data.customBody, { name, email, dashboardUrl });
@@ -356,7 +356,7 @@ https://ultrahealers.com`;
 function generateWelcomeHealerText(data) {
   const name = data.name || data.healerName || 'Practitioner';
   const email = data.email || '';
-  const dashboardUrl = process.env.HEALER_APP_URL || 'https://ultrahealers.com/healer/dashboard';
+  const dashboardUrl = (data.dashboardUrl && String(data.dashboardUrl).trim()) || process.env.HEALER_APP_URL || 'https://ultrahealers.com/healer/dashboard';
 
   if (data.customBody) {
     return renderTemplate(data.customBody, { name, email, dashboardUrl });

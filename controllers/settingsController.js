@@ -17,6 +17,8 @@ const DEFAULT_ADMIN_BOOTSTRAP = {
 
 const DEFAULT_WELCOME_EMAILS = {
   admin_email: 'ultrahealerz@gmail.com',
+  seeker_dashboard_url: process.env.SEEKER_APP_URL || 'https://ultrahealers.com/dashboard',
+  healer_dashboard_url: process.env.HEALER_APP_URL || 'https://ultrahealers.com/healer/dashboard',
   seeker_subject: 'Welcome to Ultra Healers, {{name}} - Getting Started',
   seeker_body: `Welcome, {{name}}!\n\nThank you for joining Ultra Healers. We are thrilled to have you in our community of seekers dedicated to personal growth, healing, and holistic well-being.\n\nHere is what you can do right away:\n- Discover Practitioners: Browse verified healers specializing in reiki, meditation, sound therapy, and more.\n- Book 1-on-1 Sessions: Schedule online or in-person appointments at times that suit you.\n- Explore Retreats: Find transformative wellness retreats tailored to your goals.\n\nExplore Healers & Services:\n{{dashboardUrl}}`,
   healer_subject: 'Welcome to Ultra Healers, {{name}} - Getting Started as a Practitioner',

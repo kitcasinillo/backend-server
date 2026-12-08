@@ -381,9 +381,13 @@ class NotificationService {
 
       const recipientName = name ? `, ${name}` : '';
       const recipientDisplayName = name || (isHealer ? 'Practitioner' : 'Seeker');
-      const dashboardUrl = isHealer 
-        ? (process.env.HEALER_APP_URL || 'https://ultrahealers.com/healer/dashboard')
-        : (process.env.SEEKER_APP_URL || 'https://ultrahealers.com/dashboard');
+      const configuredDashboardUrl = isHealer
+        ? customTemplate?.healer_dashboard_url
+        : customTemplate?.seeker_dashboard_url;
+      const dashboardUrl = (configuredDashboardUrl && String(configuredDashboardUrl).trim())
+        || (isHealer
+          ? (process.env.HEALER_APP_URL || 'https://ultrahealers.com/healer/dashboard')
+          : (process.env.SEEKER_APP_URL || 'https://ultrahealers.com/dashboard'));
 
       const customSubject = isHealer ? customTemplate?.healer_subject : customTemplate?.seeker_subject;
       const customBody = isHealer ? customTemplate?.healer_body : customTemplate?.seeker_body;
@@ -399,12 +403,12 @@ class NotificationService {
             : `Welcome to Ultra Healers${recipientName} - Getting Started`);
 
       const html = isHealer
-        ? generateWelcomeHealerEmail({ name, email, customBody })
-        : generateWelcomeSeekerEmail({ name, email, customBody });
+        ? generateWelcomeHealerEmail({ name, email, customBody, dashboardUrl })
+        : generateWelcomeSeekerEmail({ name, email, customBody, dashboardUrl });
 
       const text = isHealer
-        ? generateWelcomeHealerText({ name, email, customBody })
-        : generateWelcomeSeekerText({ name, email, customBody });
+        ? generateWelcomeHealerText({ name, email, customBody, dashboardUrl })
+        : generateWelcomeSeekerText({ name, email, customBody, dashboardUrl });
 
       const fromAddress = process.env.EMAIL_USER ? `"Ultra Healers" <${process.env.EMAIL_USER}>` : process.env.EMAIL_FROM;
 

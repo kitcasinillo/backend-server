@@ -17,7 +17,7 @@ const mapHealerToSearchResult = (doc) => {
     price: (d.pricing && d.pricing.session) ? d.pricing.session : 120,
     currency: (d.pricing && d.pricing.currency) ? d.pricing.currency : 'USD',
     languages: Array.isArray(d.languages) ? d.languages : ['English'],
-    gender: d.gender || 'N/A'
+    gender: d.gender || 'Not Specified'
   };
 };
 
