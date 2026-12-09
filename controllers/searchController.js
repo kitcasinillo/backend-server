@@ -1,5 +1,5 @@
 const { getDatabase } = require('../config/database');
-const { collection, getDocs, query, limit } = require('firebase/firestore');
+const { collection, getDocs, query, limit, where } = require('firebase/firestore');
 const { hasRole } = require('../utils/profileRoles');
 
 // Map Firestore healer profile to search result shape expected by seeker app
@@ -87,8 +87,19 @@ const searchHealers = async (req, res) => {
     }
 
     const params = req.body || {};
-    const q = query(collection(db, 'profiles'), limit(150));
-    const snapshot = await getDocs(q);
+    const [snapshot, activeListingsSnap, activeRetreatsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'profiles'), limit(150))),
+      getDocs(query(collection(db, 'listings'), where('status', '==', 'active'))),
+      getDocs(query(collection(db, 'retreat_listings'), where('status', '==', 'active'))),
+    ]);
+
+    const bookableHealerIds = new Set();
+    for (const docSnap of [...activeListingsSnap.docs, ...activeRetreatsSnap.docs]) {
+      const data = docSnap.data() || {};
+      if (data.is_deleted === true || data.disabled_by_account_status === true) continue;
+      const healerId = data.healerId || data.hostId || data.userId;
+      if (healerId) bookableHealerIds.add(String(healerId));
+    }
 
     const requestedMods = normalizeModalities(params.modalities || []);
 
@@ -99,6 +110,9 @@ const searchHealers = async (req, res) => {
           return false;
         }
         if (isProfileRestricted(d)) {
+          return false;
+        }
+        if (!bookableHealerIds.has(doc.id)) {
           return false;
         }
         return true;

@@ -7,6 +7,8 @@ const {
   updateAdminRetreatFields,
   messageAllRetreatSeekers,
   deleteAdminRetreat,
+  restoreAdminRetreat,
+  permanentDeleteAdminRetreat,
 } = require('../controllers/adminRetreatsController');
 
 const router = express.Router();
@@ -18,5 +20,7 @@ router.patch('/retreats/:id/approve', approveAdminRetreat);
 router.patch('/retreats/:id', updateAdminRetreatFields);
 router.post('/retreats/:id/message-all', messageAllRetreatSeekers);
 router.delete('/retreats/:id', deleteAdminRetreat);
+router.patch('/retreats/:id/restore', restoreAdminRetreat);
+router.delete('/retreats/:id/permanent', permanentDeleteAdminRetreat);
 
 module.exports = router;

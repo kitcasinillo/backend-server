@@ -1,8 +1,10 @@
 const { collection, deleteDoc, doc, getDoc, getDocs, limit, query, updateDoc, where } = require('firebase/firestore');
 const { getDatabase } = require('../config/database');
+const { isActiveOrUnfinishedBooking } = require('../utils/bookingStatus');
 
 const RETREAT_LISTINGS_COLLECTION = 'retreat_listings';
 const BOOKINGS_COLLECTION = 'bookings';
+const RETREAT_BOOKINGS_COLLECTION = 'retreat_bookings';
 const PROFILES_COLLECTION = 'profiles';
 
 const toIsoOrNull = (value) => {
@@ -19,8 +21,9 @@ const toNumber = (value, fallback = 0) => {
   return Number.isFinite(num) ? num : fallback;
 };
 
-const normalizeStatus = (value) => {
+const normalizeStatus = (value, isDeleted = false) => {
   const raw = String(value || '').trim().toLowerCase();
+  if (isDeleted === true || raw === 'deleted') return 'deleted';
   if (!raw) return 'draft';
   if (['active', 'approved', 'published', 'live'].includes(raw)) return 'active';
   if (['inactive', 'hidden', 'paused'].includes(raw)) return 'inactive';
@@ -51,7 +54,7 @@ const buildRetreatBase = (id, data, profileMap) => {
   const price = toNumber(data.pricePerPerson || data.price, 0);
   const capacity = Math.max(0, toNumber(data.maxParticipants || data.capacity, 0));
   const bookedSpots = Math.max(0, toNumber(data.bookedSpots || data.booked_spots || data.participantsBooked || data.participants, 0));
-  const status = normalizeStatus(data.status);
+  const status = normalizeStatus(data.status, data.is_deleted === true);
 
   return {
     id,
@@ -75,6 +78,10 @@ const buildRetreatBase = (id, data, profileMap) => {
     bookingPerks: Array.isArray(data.bookingPerks) ? data.bookingPerks : [],
     createdAt: toIsoOrNull(data.createdAt || data.created_at),
     updatedAt: toIsoOrNull(data.updatedAt || data.updated_at),
+    deletedAt: toIsoOrNull(data.deleted_at || data.deletedAt),
+    deletedBy: data.deleted_by || data.deletedBy || null,
+    deletedReason: data.deleted_reason || data.deletedReason || null,
+    previousStatus: data.previous_status || null,
   };
 };
 
@@ -121,7 +128,9 @@ const computeDerivedRetreat = (base, enrollments) => {
   const revenue = enrollments.reduce((sum, item) => sum + toNumber(item.amount, 0), 0);
   const safeRevenue = Number.isFinite(revenue) && revenue > 0 ? revenue : bookedSpots * toNumber(base.price, 0);
   const capacity = Math.max(0, toNumber(base.capacity, 0));
-  const status = capacity > 0 && bookedSpots >= capacity ? 'full' : base.status;
+  const status = base.status === 'deleted'
+    ? 'deleted'
+    : (capacity > 0 && bookedSpots >= capacity ? 'full' : base.status);
 
   return {
     ...base,
@@ -130,6 +139,27 @@ const computeDerivedRetreat = (base, enrollments) => {
     revenue: Number.isFinite(safeRevenue) ? safeRevenue : 0,
     status,
   };
+};
+
+const loadActiveBookingsForRetreat = async (db, retreatId) => {
+  const [bookingsSnap, retreatBookingsSnap] = await Promise.all([
+    getDocs(query(collection(db, BOOKINGS_COLLECTION), where('listingId', '==', retreatId))),
+    getDocs(query(collection(db, RETREAT_BOOKINGS_COLLECTION), where('retreatListingId', '==', retreatId))),
+  ]);
+
+  const seen = new Set();
+  const activeBookings = [];
+
+  for (const docSnap of [...bookingsSnap.docs, ...retreatBookingsSnap.docs]) {
+    if (seen.has(docSnap.id)) continue;
+    seen.add(docSnap.id);
+    const data = docSnap.data() || {};
+    if (isActiveOrUnfinishedBooking(data)) {
+      activeBookings.push({ id: docSnap.id, data });
+    }
+  }
+
+  return activeBookings;
 };
 
 const listAdminRetreats = async (req, res) => {
@@ -152,13 +182,16 @@ const listAdminRetreats = async (req, res) => {
     const startDateFrom = String(req.query.startDateFrom || '').trim();
     const startDateTo = String(req.query.startDateTo || '').trim();
 
-    const retreats = retreatSnap.docs
-      .map((docSnap) => {
-        const base = buildRetreatBase(docSnap.id, docSnap.data() || {}, profileMap);
-        const enrollments = enrollmentsByRetreat.get(docSnap.id) || [];
-        return computeDerivedRetreat(base, enrollments);
-      })
+    const allDerivedRetreats = retreatSnap.docs.map((docSnap) => {
+      const base = buildRetreatBase(docSnap.id, docSnap.data() || {}, profileMap);
+      const enrollments = enrollmentsByRetreat.get(docSnap.id) || [];
+      return computeDerivedRetreat(base, enrollments);
+    });
+
+    const retreats = allDerivedRetreats
       .filter((item) => {
+        // Hide deleted retreats by default unless explicitly filtering for deleted
+        if (statusFilters.length === 0 && item.status === 'deleted') return false;
         if (statusFilters.length > 0 && !statusFilters.includes(item.status)) return false;
         if (search) {
           const haystack = [item.title, item.location, item.hostName, item.hostEmail, item.id].filter(Boolean).join(' ').toLowerCase();
@@ -173,11 +206,12 @@ const listAdminRetreats = async (req, res) => {
       })
       .sort((a, b) => String(a.startDate || '').localeCompare(String(b.startDate || '')));
 
+    const nonDeleted = allDerivedRetreats.filter((item) => item.status !== 'deleted');
     const summary = {
-      total: retreats.length,
-      pending: retreats.filter((item) => item.status === 'pending_review').length,
-      active: retreats.filter((item) => item.status === 'active').length,
-      finished: retreats.filter((item) => item.status === 'finished').length,
+      total: nonDeleted.length,
+      pending: nonDeleted.filter((item) => item.status === 'pending_review').length,
+      active: nonDeleted.filter((item) => item.status === 'active').length,
+      finished: nonDeleted.filter((item) => item.status === 'finished').length,
     };
 
     return res.json({ success: true, retreats, summary });
@@ -193,10 +227,11 @@ const getAdminRetreatById = async (req, res) => {
     if (!db) return res.status(500).json({ success: false, error: 'Database not initialized' });
 
     const { id } = req.params;
-    const [profileMap, retreatSnap, bookings] = await Promise.all([
+    const [profileMap, retreatSnap, bookings, activeBookings] = await Promise.all([
       loadProfiles(db),
       getDoc(doc(db, RETREAT_LISTINGS_COLLECTION, id)),
       loadRetreatBookings(db),
+      loadActiveBookingsForRetreat(db, id),
     ]);
 
     if (!retreatSnap.exists()) {
@@ -207,11 +242,14 @@ const getAdminRetreatById = async (req, res) => {
     const enrollmentsByRetreat = groupEnrollmentsByRetreat(bookings, profileMap);
     const enrollments = (enrollmentsByRetreat.get(id) || []).sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
     const retreat = computeDerivedRetreat(base, enrollments);
+    const activeBookingCount = activeBookings.length;
 
     return res.json({
       success: true,
       retreat: {
         ...retreat,
+        activeBookingCount,
+        canDelete: activeBookingCount === 0 && retreat.status !== 'deleted',
         enrollments,
       },
     });
@@ -238,6 +276,11 @@ const updateAdminRetreatStatus = async (req, res) => {
     const retreatSnap = await getDoc(retreatRef);
     if (!retreatSnap.exists()) {
       return res.status(404).json({ success: false, error: 'Retreat not found' });
+    }
+
+    const existing = retreatSnap.data() || {};
+    if (normalizeStatus(existing.status, existing.is_deleted === true) === 'deleted') {
+      return res.status(400).json({ success: false, error: 'Cannot change status of a deleted retreat. Restore it first.' });
     }
 
     await updateDoc(retreatRef, {
@@ -340,16 +383,154 @@ const deleteAdminRetreat = async (req, res) => {
     if (!db) return res.status(500).json({ success: false, error: 'Database not initialized' });
 
     const { id } = req.params;
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : null;
+    const deletedBy = typeof req.body?.deletedBy === 'string' ? req.body.deletedBy.trim() : null;
+
     const retreatRef = doc(db, RETREAT_LISTINGS_COLLECTION, id);
     const retreatSnap = await getDoc(retreatRef);
     if (!retreatSnap.exists()) {
       return res.status(404).json({ success: false, error: 'Retreat not found' });
     }
 
-    await deleteDoc(retreatRef);
-    return res.json({ success: true, data: { id } });
+    const existing = retreatSnap.data() || {};
+    const currentStatus = normalizeStatus(existing.status, existing.is_deleted === true);
+    if (currentStatus === 'deleted') {
+      return res.status(400).json({ success: false, error: 'Retreat is already deleted' });
+    }
+
+    const activeBookings = await loadActiveBookingsForRetreat(db, id);
+    if (activeBookings.length > 0) {
+      return res.status(409).json({
+        success: false,
+        error: `Cannot delete this retreat because it has ${activeBookings.length} active or unfinished booking${activeBookings.length === 1 ? '' : 's'}.`,
+        activeBookingCount: activeBookings.length,
+        activeBookingIds: activeBookings.map((b) => b.id),
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const previousStatus = currentStatus !== 'deleted' ? currentStatus : 'inactive';
+    await updateDoc(retreatRef, {
+      previous_status: previousStatus,
+      status: 'deleted',
+      is_deleted: true,
+      deleted_at: nowIso,
+      deleted_by: deletedBy || null,
+      deleted_reason: reason || null,
+      updatedAt: nowIso,
+      updated_at: nowIso,
+    });
+
+    return res.json({
+      success: true,
+      data: {
+        id,
+        status: 'deleted',
+        previousStatus,
+        deletedAt: nowIso,
+        deletedBy: deletedBy || null,
+        deletedReason: reason || null,
+      },
+    });
   } catch (error) {
-    console.error('❌ Error deleting admin retreat:', error);
+    console.error('❌ Error soft-deleting admin retreat:', error);
+    return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+const restoreAdminRetreat = async (req, res) => {
+  try {
+    const db = getDatabase();
+    if (!db) return res.status(500).json({ success: false, error: 'Database not initialized' });
+
+    const { id } = req.params;
+    const restoredBy = typeof req.body?.restoredBy === 'string' ? req.body.restoredBy.trim() : null;
+
+    const retreatRef = doc(db, RETREAT_LISTINGS_COLLECTION, id);
+    const retreatSnap = await getDoc(retreatRef);
+    if (!retreatSnap.exists()) {
+      return res.status(404).json({ success: false, error: 'Retreat not found' });
+    }
+
+    const existing = retreatSnap.data() || {};
+    if (normalizeStatus(existing.status, existing.is_deleted === true) !== 'deleted') {
+      return res.status(400).json({ success: false, error: 'Retreat is not deleted' });
+    }
+
+    const prevNormalized = normalizeStatus(existing.previous_status, false);
+    const allowedRestore = new Set(['active', 'inactive', 'draft', 'pending_review', 'full', 'finished']);
+    const restoredStatus = allowedRestore.has(prevNormalized) ? prevNormalized : 'inactive';
+    const nowIso = new Date().toISOString();
+
+    await updateDoc(retreatRef, {
+      status: restoredStatus,
+      is_deleted: false,
+      deleted_at: null,
+      deleted_by: null,
+      deleted_reason: null,
+      previous_status: null,
+      restored_at: nowIso,
+      restored_by: restoredBy || null,
+      updatedAt: nowIso,
+      updated_at: nowIso,
+    });
+
+    return res.json({
+      success: true,
+      data: {
+        id,
+        status: restoredStatus,
+        restoredAt: nowIso,
+        restoredBy: restoredBy || null,
+      },
+    });
+  } catch (error) {
+    console.error('❌ Error restoring admin retreat:', error);
+    return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+const permanentDeleteAdminRetreat = async (req, res) => {
+  try {
+    const db = getDatabase();
+    if (!db) return res.status(500).json({ success: false, error: 'Database not initialized' });
+
+    const { id } = req.params;
+    const retreatRef = doc(db, RETREAT_LISTINGS_COLLECTION, id);
+    const retreatSnap = await getDoc(retreatRef);
+    if (!retreatSnap.exists()) {
+      return res.status(404).json({ success: false, error: 'Retreat not found' });
+    }
+
+    const existing = retreatSnap.data() || {};
+    if (normalizeStatus(existing.status, existing.is_deleted === true) !== 'deleted') {
+      return res.status(400).json({
+        success: false,
+        error: 'Retreat must be soft-deleted before it can be permanently deleted.',
+      });
+    }
+
+    const activeBookings = await loadActiveBookingsForRetreat(db, id);
+    if (activeBookings.length > 0) {
+      return res.status(409).json({
+        success: false,
+        error: `Cannot permanently delete this retreat because it has ${activeBookings.length} active or unfinished booking${activeBookings.length === 1 ? '' : 's'}.`,
+        activeBookingCount: activeBookings.length,
+        activeBookingIds: activeBookings.map((b) => b.id),
+      });
+    }
+
+    await deleteDoc(retreatRef);
+    return res.json({
+      success: true,
+      data: {
+        id,
+        permanentlyDeleted: true,
+        deletedAt: new Date().toISOString(),
+      },
+    });
+  } catch (error) {
+    console.error('❌ Error permanently deleting admin retreat:', error);
     return res.status(500).json({ success: false, error: error.message });
   }
 };
@@ -362,4 +543,6 @@ module.exports = {
   updateAdminRetreatFields,
   messageAllRetreatSeekers,
   deleteAdminRetreat,
+  restoreAdminRetreat,
+  permanentDeleteAdminRetreat,
 };

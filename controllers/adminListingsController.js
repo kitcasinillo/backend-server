@@ -1,6 +1,7 @@
 const { collection, doc, getDoc, getDocs, limit, query, updateDoc, where } = require('firebase/firestore');
 const { getDatabase } = require('../config/database');
 const { queryProfilesByRole } = require('../utils/profileRoles');
+const { isActiveOrUnfinishedBooking } = require('../utils/bookingStatus');
 
 const PROFILES_COLLECTION = 'profiles';
 const LISTINGS_COLLECTION = 'listings';
@@ -21,8 +22,9 @@ const toNumber = (value, fallback = 0) => {
   return Number.isFinite(num) ? num : fallback;
 };
 
-const normalizeStatus = (value) => {
+const normalizeStatus = (value, isDeleted = false) => {
   const raw = String(value || '').toLowerCase().trim();
+  if (isDeleted === true || raw === 'deleted') return 'Deleted';
   if (['active', 'approved', 'published', 'live'].includes(raw)) return 'Active';
   if (['pending', 'review', 'in_review', 'draft'].includes(raw)) return 'Pending';
   if (['rejected', 'declined'].includes(raw)) return 'Rejected';
@@ -58,7 +60,7 @@ const buildListingListItem = (docSnap, healerMap, source = 'session') => {
   const d = docSnap.data() || {};
   const healerId = d.healerId || d.hostId || d.userId || d.ownerId || null;
   const healer = healerId ? healerMap.get(healerId) : null;
-  const status = normalizeStatus(d.status);
+  const status = normalizeStatus(d.status, d.is_deleted === true);
 
   return {
     id: docSnap.id,
@@ -75,6 +77,10 @@ const buildListingListItem = (docSnap, healerMap, source = 'session') => {
     featured: d.featured === true,
     location: d.location || d.city || d.address || '',
     rawStatus: d.status || null,
+    deletedAt: toIsoOrNull(d.deleted_at || d.deletedAt),
+    deletedBy: d.deleted_by || d.deletedBy || null,
+    deletedReason: d.deleted_reason || d.deletedReason || null,
+    previousStatus: d.previous_status || null,
   };
 };
 
@@ -117,6 +123,11 @@ const listAdminListings = async (req, res) => {
     const requestedSource = String(req.query.source || '').trim();
 
     const results = items
+      .filter((item) => {
+        // Hide deleted listings by default unless explicitly filtering for Deleted
+        if (!requestedStatus && item.status === 'Deleted') return false;
+        return true;
+      })
       .filter((item) => matchesSearch(item, search))
       .filter((item) => !requestedStatus || item.status === requestedStatus)
       .filter((item) => !requestedSource || item.source === requestedSource)
@@ -138,7 +149,7 @@ const listAdminListings = async (req, res) => {
 };
 
 const loadBookingsForListing = async (db, listingId) => {
-  const snapshot = await getDocs(query(collection(db, BOOKINGS_COLLECTION), where('listingId', '==', listingId), limit(100)));
+  const snapshot = await getDocs(query(collection(db, BOOKINGS_COLLECTION), where('listingId', '==', listingId)));
   return snapshot.docs.map((bookingDoc) => {
     const d = bookingDoc.data() || {};
     return {
@@ -149,6 +160,7 @@ const loadBookingsForListing = async (db, listingId) => {
       status: summarizeBookingStatus(d.status),
       seekerName: d.seekerName || null,
       healerName: d.healerName || null,
+      isActiveOrUnfinished: isActiveOrUnfinishedBooking(d),
     };
   });
 };
@@ -175,6 +187,8 @@ const getAdminListingDetail = async (req, res) => {
     const healer = base.healerId ? healerMap.get(base.healerId) : null;
     const bookings = await loadBookingsForListing(db, id);
     const totalBookings = bookings.length;
+    const activeBookings = bookings.filter((booking) => booking.isActiveOrUnfinished);
+    const activeBookingCount = activeBookings.length;
     const totalRevenue = bookings.reduce((sum, booking) => sum + booking.amount, 0);
     const completedBookings = bookings.filter((booking) => String(booking.status).toLowerCase().includes('complete')).length;
     const completionRate = totalBookings > 0 ? Math.round((completedBookings / totalBookings) * 100) : 0;
@@ -193,12 +207,17 @@ const getAdminListingDetail = async (req, res) => {
       bookingPerks: Array.isArray(raw.bookingPerks) ? raw.bookingPerks : [],
       featured: raw.featured === true,
       revisionHistory: Array.isArray(raw.revision_history) ? raw.revision_history : [],
+      activeBookingCount,
+      canDelete: activeBookingCount === 0 && base.status !== 'Deleted',
       performance: {
         totalBookings,
         completionRate,
         totalRevenue,
       },
-      recentBookings: bookings.sort((a, b) => String(b.sessionDate || b.createdAt || '').localeCompare(String(a.sessionDate || a.createdAt || ''))).slice(0, 20),
+      recentBookings: bookings
+        .map(({ isActiveOrUnfinished, ...rest }) => rest)
+        .sort((a, b) => String(b.sessionDate || b.createdAt || '').localeCompare(String(a.sessionDate || a.createdAt || '')))
+        .slice(0, 20),
       rawListing: raw,
     };
 
@@ -230,6 +249,11 @@ const updateAdminListingStatus = async (req, res) => {
       return res.status(404).json({ success: false, error: 'Listing not found' });
     }
 
+    const existing = listingSnap.data() || {};
+    if (normalizeStatus(existing.status, existing.is_deleted === true) === 'Deleted') {
+      return res.status(400).json({ success: false, error: 'Cannot change status of a deleted listing. Restore it first.' });
+    }
+
     const updatedAt = new Date().toISOString();
     await updateDoc(listingRef, {
       status: nextRawStatus,
@@ -244,8 +268,128 @@ const updateAdminListingStatus = async (req, res) => {
   }
 };
 
+const deleteAdminListing = async (req, res) => {
+  try {
+    const db = getDatabase();
+    if (!db) return res.status(500).json({ success: false, error: 'Database not initialized' });
+
+    const { id } = req.params;
+    const source = String(req.query.source || req.body?.source || 'session').trim() === 'retreat' ? 'retreat' : 'session';
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : null;
+    const deletedBy = typeof req.body?.deletedBy === 'string' ? req.body.deletedBy.trim() : null;
+
+    const listingRef = doc(db, getListingCollection(source), id);
+    const listingSnap = await getDoc(listingRef);
+    if (!listingSnap.exists()) {
+      return res.status(404).json({ success: false, error: 'Listing not found' });
+    }
+
+    const existing = listingSnap.data() || {};
+    const currentStatus = normalizeStatus(existing.status, existing.is_deleted === true);
+    if (currentStatus === 'Deleted') {
+      return res.status(400).json({ success: false, error: 'Listing is already deleted' });
+    }
+
+    const bookings = await loadBookingsForListing(db, id);
+    const activeBookings = bookings.filter((booking) => booking.isActiveOrUnfinished);
+    if (activeBookings.length > 0) {
+      return res.status(409).json({
+        success: false,
+        error: `Cannot delete this listing because it has ${activeBookings.length} active or unfinished booking${activeBookings.length === 1 ? '' : 's'}.`,
+        activeBookingCount: activeBookings.length,
+        activeBookingIds: activeBookings.map((b) => b.id),
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const previousRawStatus = String(existing.status || 'active').toLowerCase().trim();
+    await updateDoc(listingRef, {
+      previous_status: previousRawStatus !== 'deleted' ? previousRawStatus : 'hidden',
+      status: 'deleted',
+      is_deleted: true,
+      deleted_at: nowIso,
+      deleted_by: deletedBy || null,
+      deleted_reason: reason || null,
+      updated_at: nowIso,
+      updatedAt: nowIso,
+    });
+
+    return res.json({
+      success: true,
+      data: {
+        id,
+        source,
+        status: 'Deleted',
+        previousStatus: currentStatus,
+        deletedAt: nowIso,
+        deletedBy: deletedBy || null,
+        deletedReason: reason || null,
+      },
+    });
+  } catch (error) {
+    console.error('❌ Error soft-deleting admin listing:', error);
+    return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+const restoreAdminListing = async (req, res) => {
+  try {
+    const db = getDatabase();
+    if (!db) return res.status(500).json({ success: false, error: 'Database not initialized' });
+
+    const { id } = req.params;
+    const source = String(req.query.source || req.body?.source || 'session').trim() === 'retreat' ? 'retreat' : 'session';
+    const restoredBy = typeof req.body?.restoredBy === 'string' ? req.body.restoredBy.trim() : null;
+
+    const listingRef = doc(db, getListingCollection(source), id);
+    const listingSnap = await getDoc(listingRef);
+    if (!listingSnap.exists()) {
+      return res.status(404).json({ success: false, error: 'Listing not found' });
+    }
+
+    const existing = listingSnap.data() || {};
+    if (normalizeStatus(existing.status, existing.is_deleted === true) !== 'Deleted') {
+      return res.status(400).json({ success: false, error: 'Listing is not deleted' });
+    }
+
+    const prevRaw = String(existing.previous_status || '').toLowerCase().trim();
+    const restoredRawStatus = ['active', 'pending', 'rejected', 'hidden'].includes(prevRaw) ? prevRaw : 'hidden';
+    const restoredStatus = normalizeStatus(restoredRawStatus, false);
+    const nowIso = new Date().toISOString();
+
+    await updateDoc(listingRef, {
+      status: restoredRawStatus,
+      is_deleted: false,
+      deleted_at: null,
+      deleted_by: null,
+      deleted_reason: null,
+      previous_status: null,
+      restored_at: nowIso,
+      restored_by: restoredBy || null,
+      updated_at: nowIso,
+      updatedAt: nowIso,
+    });
+
+    return res.json({
+      success: true,
+      data: {
+        id,
+        source,
+        status: restoredStatus,
+        restoredAt: nowIso,
+        restoredBy: restoredBy || null,
+      },
+    });
+  } catch (error) {
+    console.error('❌ Error restoring admin listing:', error);
+    return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
 module.exports = {
   listAdminListings,
   getAdminListingDetail,
   updateAdminListingStatus,
+  deleteAdminListing,
+  restoreAdminListing,
 };
