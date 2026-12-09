@@ -92,6 +92,94 @@ const deriveAudienceLabel = (segments = [], audienceFilter = {}, customRecipient
   return 'All Users';
 };
 
+const RESTRICTED_ACCOUNT_STATUSES = new Set(['deleted', 'suspended', 'blocked', 'inactive']);
+
+const isLegacyProfileRestricted = (p = {}) => {
+  const acctStatus = String(p.status || p.account_status || '').toLowerCase().trim();
+  return (
+    RESTRICTED_ACCOUNT_STATUSES.has(acctStatus) ||
+    p.is_deleted === true ||
+    p.deleted === true ||
+    p.is_suspended === true ||
+    p.suspended === true
+  );
+};
+
+const isRoleRestricted = (p = {}, roleKey) => {
+  const roleStatus = String(p[`${roleKey}_status`] || '').toLowerCase().trim();
+  return (
+    RESTRICTED_ACCOUNT_STATUSES.has(roleStatus) ||
+    p[`${roleKey}_deleted`] === true ||
+    p[`${roleKey}_suspended`] === true
+  );
+};
+
+const getActiveCampaignRoles = (p = {}) => {
+  if (isLegacyProfileRestricted(p)) {
+    return { activeHealer: false, activeSeeker: false, isEligible: false };
+  }
+
+  const hasHealerRole = hasRole(p, 'healer');
+  const hasSeekerRole = hasRole(p, 'seeker');
+  const activeHealer = hasHealerRole && !isRoleRestricted(p, 'healer');
+  const activeSeeker = hasSeekerRole && !isRoleRestricted(p, 'seeker');
+
+  if (hasHealerRole || hasSeekerRole) {
+    return {
+      activeHealer,
+      activeSeeker,
+      isEligible: activeHealer || activeSeeker,
+    };
+  }
+
+  // Generic profile without explicit healer/seeker role
+  const anyRoleFlagDeleted = isRoleRestricted(p, 'healer') || isRoleRestricted(p, 'seeker');
+  return {
+    activeHealer: false,
+    activeSeeker: false,
+    isEligible: !anyRoleFlagDeleted,
+  };
+};
+
+const getAuthDisplayNamesByUids = async (uids = []) => {
+  const nameMap = new Map();
+  const uniqueUids = Array.from(new Set(uids.filter((u) => typeof u === 'string' && u.trim())));
+  if (uniqueUids.length === 0) return nameMap;
+
+  try {
+    const { initAdmin } = require('../config/firebaseAdmin');
+    const adminApp = initAdmin();
+    const auth = adminApp.auth();
+
+    for (let i = 0; i < uniqueUids.length; i += 100) {
+      const batch = uniqueUids.slice(i, i + 100).map((uid) => ({ uid }));
+      const result = await auth.getUsers(batch);
+      for (const userRecord of result.users || []) {
+        if (userRecord?.uid && userRecord?.displayName) {
+          nameMap.set(userRecord.uid, userRecord.displayName);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('⚠️ Could not fetch Firebase Auth display names for campaigns:', err?.message || err);
+  }
+
+  return nameMap;
+};
+
+const resolveCampaignUserName = (p = {}, { authDisplayName = null, preferSeekerName = false, email = '' } = {}) => {
+  const fullName = `${p.first_name || ''} ${p.last_name || ''}`.trim();
+  const cleanAuth = typeof authDisplayName === 'string' ? authDisplayName.trim() : '';
+  const seekerDisplay = typeof p.seeker_display_name === 'string' ? p.seeker_display_name.trim() : '';
+  const displayName = typeof p.display_name === 'string' ? p.display_name.trim() : '';
+  const fallback = email ? email.split('@')[0] : 'User';
+
+  if (preferSeekerName) {
+    return cleanAuth || seekerDisplay || displayName || fullName || p.name || fallback;
+  }
+  return fullName || displayName || p.name || cleanAuth || fallback;
+};
+
 const resolveAudienceRecipients = async (db, filters = {}) => {
   const {
     role,
@@ -179,20 +267,22 @@ const resolveAudienceRecipients = async (db, filters = {}) => {
       ? new Date(Date.now() - Number(joinedInLastDays) * 86400000).toISOString()
       : null;
 
+    const matchedProfiles = [];
+
     profilesSnap.docs.forEach((pDoc) => {
       const p = pDoc.data() || {};
       const email = normalizeEmail(p.email || p.contact_email);
       if (!email || !email.includes('@')) return;
       if (unsubscribedSet.has(email)) return;
 
-      // Exclude deleted/suspended accounts
-      const acctStatus = String(p.status || p.account_status || '').toLowerCase();
-      if (acctStatus === 'deleted' || p.is_deleted === true || p.deleted === true) return;
+      // Exclude deleted/suspended/inactive accounts (both legacy global and role-scoped flags)
+      const { activeHealer, activeSeeker, isEligible } = getActiveCampaignRoles(p);
+      if (!isEligible) return;
 
       // Role filter
       if (role && role !== 'all') {
-        if (role === 'healer' && !hasRole(p, 'healer')) return;
-        if (role === 'seeker' && !hasRole(p, 'seeker')) return;
+        if (role === 'healer' && !activeHealer) return;
+        if (role === 'seeker' && !activeSeeker) return;
       }
 
       // Subscription type filter
@@ -234,13 +324,27 @@ const resolveAudienceRecipients = async (db, filters = {}) => {
         if (!wanted.some((w) => loc.includes(w))) return;
       }
 
-      const fullName = `${p.first_name || ''} ${p.last_name || ''}`.trim() || p.display_name || p.name || email.split('@')[0];
-      const firstName = p.first_name || fullName.split(' ')[0] || 'there';
+      const preferSeekerName = role === 'seeker' || (activeSeeker && !activeHealer);
+      matchedProfiles.push({ id: pDoc.id, p, email, preferSeekerName });
+    });
+
+    const seekerUids = matchedProfiles.filter((m) => m.preferSeekerName).map((m) => m.id);
+    const authNameMap = await getAuthDisplayNamesByUids(seekerUids);
+
+    matchedProfiles.forEach(({ id, p, email, preferSeekerName }) => {
+      const resolvedName = resolveCampaignUserName(p, {
+        authDisplayName: authNameMap.get(id) || null,
+        preferSeekerName,
+        email,
+      });
+      const firstName = preferSeekerName
+        ? (resolvedName.split(' ')[0] || 'there')
+        : (p.first_name || resolvedName.split(' ')[0] || 'there');
 
       recipientMap.set(email, {
-        id: pDoc.id,
+        id,
         email,
-        name: fullName,
+        name: resolvedName,
         firstName,
       });
     });
@@ -552,32 +656,58 @@ const searchCampaignUsers = async (req, res) => {
     const roleFilter = String(req.query.role || 'all').toLowerCase().trim();
 
     const profilesSnap = await getDocs(collection(db, PROFILES_COLLECTION));
-    const users = [];
+    const eligibleEntries = [];
 
     profilesSnap.docs.forEach((pDoc) => {
       const p = pDoc.data() || {};
       const email = normalizeEmail(p.email || p.contact_email);
       if (!email || !email.includes('@')) return;
 
-      const acctStatus = String(p.status || p.account_status || '').toLowerCase();
-      if (acctStatus === 'deleted' || p.is_deleted === true || p.deleted === true) return;
+      const { activeHealer, activeSeeker, isEligible } = getActiveCampaignRoles(p);
+      if (!isEligible) return;
 
-      const isHealer = hasRole(p, 'healer');
-      const isSeeker = hasRole(p, 'seeker');
+      if (roleFilter === 'healer' && !activeHealer) return;
+      if (roleFilter === 'seeker' && !activeSeeker) return;
 
-      if (roleFilter === 'healer' && !isHealer) return;
-      if (roleFilter === 'seeker' && !isSeeker) return;
+      const preferSeekerName = roleFilter === 'seeker' || (activeSeeker && !activeHealer);
+      eligibleEntries.push({
+        id: pDoc.id,
+        p,
+        email,
+        activeHealer,
+        activeSeeker,
+        preferSeekerName,
+      });
+    });
 
-      const name = `${p.first_name || ''} ${p.last_name || ''}`.trim() || p.display_name || p.name || email.split('@')[0];
+    const seekerUids = eligibleEntries.filter((e) => e.activeSeeker).map((e) => e.id);
+    const authNameMap = await getAuthDisplayNamesByUids(seekerUids);
+    const users = [];
+
+    eligibleEntries.forEach(({ id, p, email, activeHealer, activeSeeker, preferSeekerName }) => {
+      const authDisplayName = authNameMap.get(id) || null;
+      const baseName = resolveCampaignUserName(p, {
+        authDisplayName,
+        preferSeekerName,
+        email,
+      });
+
+      const showDualName =
+        roleFilter === 'all' &&
+        activeHealer &&
+        activeSeeker &&
+        authDisplayName &&
+        authDisplayName.trim().toLowerCase() !== baseName.trim().toLowerCase();
+      const name = showDualName ? `${baseName} (${authDisplayName.trim()})` : baseName;
 
       if (q) {
-        const haystack = `${name} ${email} ${pDoc.id}`.toLowerCase();
+        const haystack = `${baseName} ${authDisplayName || ''} ${email} ${id}`.toLowerCase();
         if (!haystack.includes(q)) return;
       }
 
-      const roleLabel = isHealer && isSeeker ? 'Healer & Seeker' : isHealer ? 'Healer' : isSeeker ? 'Seeker' : 'User';
+      const roleLabel = activeHealer && activeSeeker ? 'Healer & Seeker' : activeHealer ? 'Healer' : activeSeeker ? 'Seeker' : 'User';
       users.push({
-        id: pDoc.id,
+        id,
         name,
         email,
         role: roleLabel,

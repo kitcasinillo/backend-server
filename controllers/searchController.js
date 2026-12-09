@@ -2,6 +2,19 @@ const { getDatabase } = require('../config/database');
 const { collection, getDocs, query, limit, where } = require('firebase/firestore');
 const { hasRole } = require('../utils/profileRoles');
 
+const DEFAULT_HEALER_AVATAR = '/default-healer-avatar.svg';
+const LEGACY_PLACEHOLDER_AVATAR_ID = 'photo-1559839734-2b71ea197ec2';
+
+const resolveHealerPhoto = (...candidates) => {
+  for (const candidate of candidates) {
+    const url = typeof candidate === 'string' ? candidate.trim() : '';
+    if (url && !url.includes(LEGACY_PLACEHOLDER_AVATAR_ID)) {
+      return url;
+    }
+  }
+  return DEFAULT_HEALER_AVATAR;
+};
+
 // Map Firestore healer profile to search result shape expected by seeker app
 const mapHealerToSearchResult = (doc) => {
   const d = doc.data();
@@ -11,7 +24,7 @@ const mapHealerToSearchResult = (doc) => {
   return {
     id: doc.id,
     name,
-    photo: d.profile_picture || d.avatar_url || 'https://images.unsplash.com/photo-1559839734-2b71ea197ec2?w=150&h=150&fit=crop&crop=face',
+    photo: resolveHealerPhoto(d.profile_picture, d.avatar_url),
     modalities: Array.isArray(d.modalities) ? d.modalities : [],
     rating: d.rating || 4.5,
     price: (d.pricing && d.pricing.session) ? d.pricing.session : 120,

@@ -81,6 +81,43 @@ const fullNameFromProfile = (data = {}, fallback = 'Unknown User') => {
   return fullName || data.display_name || data.name || fallback;
 };
 
+const seekerNameFromProfile = (data = {}, authDisplayName = null, fallback = 'Seeker') => {
+  const cleanAuthName = typeof authDisplayName === 'string' ? authDisplayName.trim() : '';
+  if (cleanAuthName) return cleanAuthName;
+  const seekerDisplayName = typeof data.seeker_display_name === 'string' ? data.seeker_display_name.trim() : '';
+  if (seekerDisplayName) return seekerDisplayName;
+  const displayName = typeof data.display_name === 'string' ? data.display_name.trim() : '';
+  if (displayName) return displayName;
+  return fullNameFromProfile(data, fallback);
+};
+
+const getAuthDisplayNamesByUids = async (uids = []) => {
+  const nameMap = new Map();
+  const uniqueUids = Array.from(new Set(uids.filter((u) => typeof u === 'string' && u.trim())));
+  if (uniqueUids.length === 0) return nameMap;
+
+  try {
+    const { initAdmin } = require('../config/firebaseAdmin');
+    const adminApp = initAdmin();
+    const auth = adminApp.auth();
+
+    // Firebase Admin auth.getUsers() accepts up to 100 identifiers per call
+    for (let i = 0; i < uniqueUids.length; i += 100) {
+      const batch = uniqueUids.slice(i, i + 100).map((uid) => ({ uid }));
+      const result = await auth.getUsers(batch);
+      for (const userRecord of result.users || []) {
+        if (userRecord?.uid && userRecord?.displayName) {
+          nameMap.set(userRecord.uid, userRecord.displayName);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('⚠️ Could not fetch Firebase Auth display names for seekers:', err?.message || err);
+  }
+
+  return nameMap;
+};
+
 const userStatusFromProfile = (data = {}, role = null) => {
   if (role === 'healer' || role === 'seeker') {
     const roleStatus = data[`${role}_status`];
@@ -135,12 +172,12 @@ const mapHealerListItem = (profileDoc) => {
   };
 };
 
-const mapSeekerListItem = (profileDoc) => {
+const mapSeekerListItem = (profileDoc, authDisplayName = null) => {
   const d = profileDoc.data() || {};
 
   return {
     id: profileDoc.id,
-    name: fullNameFromProfile(d, 'Seeker'),
+    name: seekerNameFromProfile(d, authDisplayName, 'Seeker'),
     email: d.email || d.contact_email || '',
     status: userStatusFromProfile(d, 'seeker'),
     verified: isProfileVerified(d),
@@ -264,7 +301,8 @@ const listSeekers = async (req, res) => {
       endIso = end.toISOString();
     }
 
-    const allSeekers = docs.map(mapSeekerListItem);
+    const authNameMap = await getAuthDisplayNamesByUids(docs.map((d) => d.id));
+    const allSeekers = docs.map((d) => mapSeekerListItem(d, authNameMap.get(d.id) || null));
 
     const inRange = allSeekers.filter(item => {
       if (!startIso && !endIso) return true;
@@ -369,6 +407,7 @@ const getSeekerDetail = async (req, res) => {
     }
 
     const profile = profileSnap.data() || {};
+    const authNameMap = await getAuthDisplayNamesByUids([id]);
     const bookingSnap = await getDocs(query(collection(db, BOOKINGS_COLLECTION), where('seekerId', '==', id), limit(20)));
     const bookings = bookingSnap.docs.map(buildBookingSummary).sort((a, b) => String(b.sessionDate || b.createdAt || '').localeCompare(String(a.sessionDate || a.createdAt || '')));
 
@@ -377,7 +416,7 @@ const getSeekerDetail = async (req, res) => {
     const result = {
       id,
       role: 'seeker',
-      name: fullNameFromProfile(profile, 'Seeker'),
+      name: seekerNameFromProfile(profile, authNameMap.get(id) || null, 'Seeker'),
       email: profile.email || profile.contact_email || '',
       status: userStatusFromProfile(profile, 'seeker'),
       verified: isProfileVerified(profile),
