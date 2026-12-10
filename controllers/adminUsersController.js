@@ -889,14 +889,14 @@ const sendHealerVerificationStatusEmail = async ({ email, name, status, reason }
         <p style="margin:22px 0;"><a href="${healerAppUrl}/dashboard" style="display:inline-block;background-color:#01A3B4;color:#ffffff;text-decoration:none;padding:12px 22px;border-radius:8px;font-weight:600;font-size:14px;">Go to Healer Dashboard</a></p>`;
       bodyText = `Great news! Your UltraHealers healer account has been approved and verified. Your profile and active listings are now live and visible to seekers.\n\nGo to Healer Dashboard: ${healerAppUrl}/dashboard`;
     } else if (status === 'rejected') {
-      subject = 'Update on your UltraHealers healer verification';
-      heading = 'Healer Verification Update';
+      subject = 'Your UltraHealers healer verification status was updated';
+      heading = 'Verification Status Updated';
       const reasonBlock = escapedReason
         ? `<div style="margin:16px 0;padding:14px 16px;background:#f8fafc;border-left:4px solid #01A3B4;border-radius:6px;color:#334155;font-size:14px;line-height:1.6;"><strong>Note from our team:</strong><br/>${escapedReason}</div>`
         : '';
-      bodyHtml = `<p style="margin:0 0 14px;color:#334155;line-height:1.6;">Thank you for submitting your UltraHealers healer profile for review. Before we can approve your verification, we need a quick update to your profile details.</p>${reasonBlock}<p style="margin:0 0 14px;color:#334155;line-height:1.6;">Once you have updated your profile (or added optional supporting credentials), you can resubmit for verification anytime.</p>
+      bodyHtml = `<p style="margin:0 0 14px;color:#334155;line-height:1.6;">Your healer account verification status has been updated to <strong>Not Approved</strong>. Your profile and listings remain hidden from seeker search until verification is approved.</p>${reasonBlock}<p style="margin:0 0 14px;color:#334155;line-height:1.6;">You may review your healer profile and submit a new verification request whenever you are ready.</p>
         <p style="margin:22px 0;"><a href="${healerAppUrl}/edit-profile" style="display:inline-block;background-color:#01A3B4;color:#ffffff;text-decoration:none;padding:12px 22px;border-radius:8px;font-weight:600;font-size:14px;">Review Profile</a></p>`;
-      bodyText = `Thank you for submitting your UltraHealers healer profile for review. Before we can approve your verification, we need a quick update to your profile details.${cleanReason ? `\n\nNote from our team:\n${cleanReason}` : ''}\n\nOnce you have updated your profile, you can resubmit for verification anytime: ${healerAppUrl}/edit-profile`;
+      bodyText = `Your healer account verification status has been updated to Not Approved. Your profile and listings remain hidden from seeker search until verification is approved.${cleanReason ? `\n\nNote from our team:\n${cleanReason}` : ''}\n\nYou may review your healer profile and submit a new verification request whenever you are ready: ${healerAppUrl}/edit-profile`;
     } else {
       subject = 'Your UltraHealers healer verification status was updated';
       heading = 'Verification Status Updated';
