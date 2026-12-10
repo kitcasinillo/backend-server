@@ -37,6 +37,7 @@ const isProfileRestricted = (d = {}) => {
   );
 };
 const { sendEvent: sendN8nEvent } = require('../utils/n8n');
+const { isHealerProfileVerified } = require('../utils/healerVerification');
 
 // In-memory cache for request deduplication
 const pendingRequests = new Map();
@@ -111,12 +112,22 @@ const createBooking = async (req, res) => {
     if (db) {
       try {
         const healerSnap = await getDoc(doc(db, 'profiles', healerId));
-        if (healerSnap.exists() && isProfileRestricted(healerSnap.data() || {})) {
-          pendingRequests.delete(paymentIntentId);
-          return res.status(403).json({
-            success: false,
-            error: 'This healer is currently unavailable and cannot accept new bookings.'
-          });
+        if (healerSnap.exists()) {
+          const healerData = healerSnap.data() || {};
+          if (isProfileRestricted(healerData)) {
+            pendingRequests.delete(paymentIntentId);
+            return res.status(403).json({
+              success: false,
+              error: 'This healer is currently unavailable and cannot accept new bookings.'
+            });
+          }
+          if (!isHealerProfileVerified(healerData)) {
+            pendingRequests.delete(paymentIntentId);
+            return res.status(403).json({
+              success: false,
+              error: 'This healer is pending account verification and cannot accept bookings yet.'
+            });
+          }
         }
       } catch (healerCheckError) {
         console.warn('⚠️ Could not verify healer availability before booking:', healerCheckError.message);

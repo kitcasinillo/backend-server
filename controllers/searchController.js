@@ -1,6 +1,7 @@
 const { getDatabase } = require('../config/database');
 const { collection, getDocs, query, limit, where } = require('firebase/firestore');
 const { hasRole } = require('../utils/profileRoles');
+const { isHealerProfileVerified } = require('../utils/healerVerification');
 
 const DEFAULT_HEALER_AVATAR = '/default-healer-avatar.svg';
 const LEGACY_PLACEHOLDER_AVATAR_ID = 'photo-1559839734-2b71ea197ec2';
@@ -123,6 +124,9 @@ const searchHealers = async (req, res) => {
           return false;
         }
         if (isProfileRestricted(d)) {
+          return false;
+        }
+        if (!isHealerProfileVerified(d)) {
           return false;
         }
         if (!bookableHealerIds.has(doc.id)) {

@@ -5,6 +5,7 @@ const { initAdmin } = require('../config/firebaseAdmin');
 const { calculateCommissionBreakdown } = require('../utils/commissionCalculator');
 const { getHealerStripeAccount, createHealerStripeAccount } = require('../utils/stripeConnect');
 const { sendEvent: sendN8nEvent } = require('../utils/n8n');
+const { isHealerProfileVerified } = require('../utils/healerVerification');
 
 // Create payment intent with commission model
 const createPaymentIntent = async (req, res) => {
@@ -72,6 +73,12 @@ const createPaymentIntent = async (req, res) => {
               return res.status(403).json({
                 success: false,
                 error: 'This healer is currently unavailable and cannot accept new bookings.'
+              });
+            }
+            if (!isHealerProfileVerified(d)) {
+              return res.status(403).json({
+                success: false,
+                error: 'This healer is pending account verification and cannot accept bookings yet.'
               });
             }
           }

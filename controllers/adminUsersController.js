@@ -1,6 +1,12 @@
 const { collection, deleteDoc, doc, getDoc, getDocs, limit, query, updateDoc, where } = require('firebase/firestore');
 const { getDatabase } = require('../config/database');
+const { getEmailTransporter } = require('../config/email');
 const { getProfileRoles, queryProfilesByRole } = require('../utils/profileRoles');
+const {
+  VALID_HEALER_VERIFICATION_STATUSES,
+  getHealerVerificationStatus,
+  isHealerProfileVerified,
+} = require('../utils/healerVerification');
 
 const PROFILES_COLLECTION = 'profiles';
 const BOOKINGS_COLLECTION = 'bookings';
@@ -155,6 +161,7 @@ const isProfileVerified = (data = {}) => {
 const mapHealerListItem = (profileDoc) => {
   const d = profileDoc.data() || {};
   const subscription = d.subscription_type === 'premium' || d.is_premium === true ? 'Premium' : 'Free';
+  const verificationStatus = getHealerVerificationStatus(d);
 
   return {
     id: profileDoc.id,
@@ -162,7 +169,10 @@ const mapHealerListItem = (profileDoc) => {
     email: d.email || d.contact_email || '',
     subscription,
     status: userStatusFromProfile(d, 'healer'),
-    verified: isProfileVerified(d),
+    verified: verificationStatus === 'verified',
+    verificationStatus,
+    verificationSubmittedAt: toIsoOrNull(d.healer_verification_submitted_at || d.verification_submitted_at),
+    verificationReason: d.healer_verification_reason || d.verification_reason || null,
     totalEarned: toNumber(d.total_earned || d.earnings_total || d.totalEarnings || d.total_income, 0),
     joinedDate: toIsoOrNull(d.created_at || d.createdAt || d.joined_at) || null,
     avatarUrl: d.profile_picture || d.avatar_url || d.photo_url || '',
@@ -227,6 +237,7 @@ const listHealers = async (req, res) => {
     const search = String(req.query.q || '').toLowerCase().trim();
     const requestedStatus = String(req.query.status || '').trim();
     const requestedSubscription = String(req.query.subscription || '').trim();
+    const requestedVerificationStatus = String(req.query.verificationStatus || '').toLowerCase().trim();
     const startDate = req.query.startDate;
     const endDate = req.query.endDate;
 
@@ -257,6 +268,7 @@ const listHealers = async (req, res) => {
       .filter((item) => matchesSearch(item, search))
       .filter((item) => !requestedStatus || item.status === requestedStatus)
       .filter((item) => !requestedSubscription || item.subscription === requestedSubscription)
+      .filter((item) => !requestedVerificationStatus || requestedVerificationStatus === 'all' || item.verificationStatus === requestedVerificationStatus)
       .sort((a, b) => a.name.localeCompare(b.name));
 
     const totalCountInRange = results.length;
@@ -360,13 +372,18 @@ const getHealerDetail = async (req, res) => {
     const bookingSnap = await getDocs(query(collection(db, BOOKINGS_COLLECTION), where('healerId', '==', id), limit(100)));
     const bookings = bookingSnap.docs.map(buildBookingSummary).sort((a, b) => String(b.sessionDate || b.createdAt || '').localeCompare(String(a.sessionDate || a.createdAt || '')));
 
+    const verificationStatus = getHealerVerificationStatus(profile);
     const result = {
       id,
       role: 'healer',
       name: fullNameFromProfile(profile, 'Healer'),
       email: profile.email || profile.contact_email || '',
       status: userStatusFromProfile(profile, 'healer'),
-      verified: isProfileVerified(profile),
+      verified: verificationStatus === 'verified',
+      verificationStatus,
+      verificationSubmittedAt: toIsoOrNull(profile.healer_verification_submitted_at || profile.verification_submitted_at),
+      verifiedAt: toIsoOrNull(profile.healer_verified_at || profile.verified_at),
+      verificationReason: profile.healer_verification_reason || profile.verification_reason || null,
       subscription: profile.subscription_type === 'premium' || profile.is_premium === true ? 'Premium' : 'Free',
       totalEarned: totalEarnedFromBookings || toNumber(profile.total_earned || profile.earnings_total || profile.totalEarnings || profile.total_income, 0),
       pendingPayout: toNumber(profile.pending_payout || profile.pendingPayout || profile.pending_balance, 0),
@@ -846,16 +863,159 @@ const listAuthUsers = async (req, res) => {
   }
 };
 
+const sendHealerVerificationStatusEmail = async ({ email, name, status, reason }) => {
+  if (!email) return { emailSent: false, emailError: 'No recipient email' };
+  try {
+    const transporter = getEmailTransporter();
+    if (!transporter || !process.env.EMAIL_USER) {
+      return { emailSent: false, emailError: 'Email service not configured' };
+    }
+
+    const fromEmail = process.env.EMAIL_USER;
+    const healerAppUrl = (process.env.HEALER_APP_URL || 'https://healer.ultrahealers.com').replace(/\/+$/, '');
+    const greeting = name ? `Hi ${name},` : 'Hi there,';
+    const cleanReason = reason ? String(reason).trim() : '';
+    const escapedReason = cleanReason.replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br/>');
+
+    let subject = 'Update on your UltraHealers healer verification';
+    let heading = 'Healer Verification Update';
+    let bodyHtml = '';
+    let bodyText = '';
+
+    if (status === 'verified') {
+      subject = 'Your UltraHealers healer account is now verified';
+      heading = 'Your Healer Account Is Verified';
+      bodyHtml = `<p style="margin:0 0 14px;color:#334155;line-height:1.6;">Great news! Your UltraHealers healer account has been approved and verified. Your profile and active listings are now live and visible to seekers, and your profile now displays the Verified badge.</p>
+        <p style="margin:22px 0;"><a href="${healerAppUrl}/dashboard" style="display:inline-block;background-color:#01A3B4;color:#ffffff;text-decoration:none;padding:12px 22px;border-radius:8px;font-weight:600;font-size:14px;">Go to Healer Dashboard</a></p>`;
+      bodyText = `Great news! Your UltraHealers healer account has been approved and verified. Your profile and active listings are now live and visible to seekers.\n\nGo to Healer Dashboard: ${healerAppUrl}/dashboard`;
+    } else if (status === 'rejected') {
+      subject = 'Update on your UltraHealers healer verification';
+      heading = 'Healer Verification Update';
+      const reasonBlock = escapedReason
+        ? `<div style="margin:16px 0;padding:14px 16px;background:#f8fafc;border-left:4px solid #01A3B4;border-radius:6px;color:#334155;font-size:14px;line-height:1.6;"><strong>Note from our team:</strong><br/>${escapedReason}</div>`
+        : '';
+      bodyHtml = `<p style="margin:0 0 14px;color:#334155;line-height:1.6;">Thank you for submitting your UltraHealers healer profile for review. Before we can approve your verification, we need a quick update to your profile details.</p>${reasonBlock}<p style="margin:0 0 14px;color:#334155;line-height:1.6;">Once you have updated your profile (or added optional supporting credentials), you can resubmit for verification anytime.</p>
+        <p style="margin:22px 0;"><a href="${healerAppUrl}/edit-profile" style="display:inline-block;background-color:#01A3B4;color:#ffffff;text-decoration:none;padding:12px 22px;border-radius:8px;font-weight:600;font-size:14px;">Review Profile</a></p>`;
+      bodyText = `Thank you for submitting your UltraHealers healer profile for review. Before we can approve your verification, we need a quick update to your profile details.${cleanReason ? `\n\nNote from our team:\n${cleanReason}` : ''}\n\nOnce you have updated your profile, you can resubmit for verification anytime: ${healerAppUrl}/edit-profile`;
+    } else {
+      subject = 'Your UltraHealers healer verification status was updated';
+      heading = 'Verification Status Updated';
+      const reasonBlock = escapedReason
+        ? `<div style="margin:16px 0;padding:14px 16px;background:#f8fafc;border-left:4px solid #01A3B4;border-radius:6px;color:#334155;font-size:14px;line-height:1.6;"><strong>Note from our team:</strong><br/>${escapedReason}</div>`
+        : '';
+      bodyHtml = `<p style="margin:0 0 14px;color:#334155;line-height:1.6;">Your healer account verification status has been changed to <strong>Unverified</strong>. Your profile and listings are temporarily hidden from seeker search until verification is re-approved.</p>${reasonBlock}<p style="margin:22px 0;"><a href="${healerAppUrl}/edit-profile" style="display:inline-block;background-color:#01A3B4;color:#ffffff;text-decoration:none;padding:12px 22px;border-radius:8px;font-weight:600;font-size:14px;">Review Profile</a></p>`;
+      bodyText = `Your healer account verification status has been changed to Unverified. Your profile and listings are temporarily hidden from seeker search until verification is re-approved.${cleanReason ? `\n\nNote from our team:\n${cleanReason}` : ''}\n\nReview Profile: ${healerAppUrl}/edit-profile`;
+    }
+
+    const html = `
+      <div style="font-family:Arial,Helvetica,sans-serif;max-width:580px;margin:0 auto;padding:24px;color:#1e293b;">
+        <h2 style="margin:0 0 14px;color:#0f172a;font-size:20px;">${heading}</h2>
+        <p style="margin:0 0 14px;color:#334155;line-height:1.6;">${greeting}</p>
+        ${bodyHtml}
+        <p style="margin:20px 0 0;color:#64748b;font-size:13px;">Warm regards,<br/>The UltraHealers Team</p>
+      </div>
+    `;
+    const text = `${greeting}\n\n${bodyText}\n\nWarm regards,\nThe UltraHealers Team`;
+
+    await transporter.sendMail({
+      from: `UltraHealers <${fromEmail}>`,
+      replyTo: fromEmail,
+      to: email,
+      subject,
+      text,
+      html,
+    });
+    return { emailSent: true, emailError: null };
+  } catch (err) {
+    console.warn('⚠️ Failed to send healer verification email:', err?.message || err);
+    return { emailSent: false, emailError: err?.message || 'Failed to send email' };
+  }
+};
+
+const submitHealerVerification = async (req, res) => {
+  try {
+    const db = getDatabase();
+    if (!db) return res.status(500).json({ success: false, error: 'Database not initialized' });
+
+    const { id } = req.params;
+    if (!id) {
+      return res.status(400).json({ success: false, error: 'Healer ID is required' });
+    }
+
+    const profileRef = doc(db, PROFILES_COLLECTION, id);
+    const profileSnap = await getDoc(profileRef);
+    if (!profileSnap.exists()) {
+      return res.status(404).json({ success: false, error: 'Healer profile not found' });
+    }
+
+    const profile = profileSnap.data() || {};
+    const currentStatus = getHealerVerificationStatus(profile);
+    if (currentStatus === 'verified') {
+      return res.json({
+        success: true,
+        data: {
+          id,
+          verified: true,
+          verificationStatus: 'verified',
+          message: 'Your healer account is already verified.',
+        },
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const hasCredentials =
+      (Array.isArray(profile.credentials) && profile.credentials.length > 0) ||
+      (Array.isArray(profile.licenses) && profile.licenses.length > 0);
+
+    await updateDoc(profileRef, {
+      healer_verification_status: 'pending_review',
+      verification_status: 'pending_review',
+      is_verified: false,
+      verified: false,
+      healer_verification_submitted_at: nowIso,
+      verification_submitted_at: nowIso,
+      healer_verification_reason: null,
+      verification_reason: null,
+      updated_at: nowIso,
+    });
+
+    return res.json({
+      success: true,
+      data: {
+        id,
+        verified: false,
+        verificationStatus: 'pending_review',
+        submittedAt: nowIso,
+        hasCredentials,
+      },
+    });
+  } catch (error) {
+    console.error('❌ Error submitting healer verification:', error);
+    return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
 const updateUserVerification = (targetRole) => async (req, res) => {
   try {
     const db = getDatabase();
     if (!db) return res.status(500).json({ success: false, error: 'Database not initialized' });
 
     const { id } = req.params;
-    const { verified, reason } = req.body || {};
-    if (typeof verified !== 'boolean') {
-      return res.status(400).json({ success: false, error: 'verified (boolean) is required' });
+    const { verified, status, reason } = req.body || {};
+
+    let nextStatus = null;
+    if (typeof status === 'string' && VALID_HEALER_VERIFICATION_STATUSES.includes(status.toLowerCase().trim())) {
+      nextStatus = status.toLowerCase().trim();
+    } else if (typeof verified === 'boolean') {
+      nextStatus = verified ? 'verified' : 'unverified';
+    } else {
+      return res.status(400).json({
+        success: false,
+        error: 'verified (boolean) or valid status (verified, rejected, unverified, pending_review) is required',
+      });
     }
+
+    const isVerified = nextStatus === 'verified';
 
     const profileRef = doc(db, PROFILES_COLLECTION, id);
     const profileSnap = await getDoc(profileRef);
@@ -863,26 +1023,77 @@ const updateUserVerification = (targetRole) => async (req, res) => {
       return res.status(404).json({ success: false, error: 'User not found' });
     }
 
+    const profile = profileSnap.data() || {};
     const updatedAt = new Date().toISOString();
     const cleanReason = typeof reason === 'string' && reason.trim() ? reason.trim() : null;
 
+    if (targetRole === 'healer') {
+      // Decoupled from email verification: never modify email_verified or Firebase Auth emailVerified
+      await updateDoc(profileRef, {
+        healer_verification_status: nextStatus,
+        verification_status: nextStatus,
+        is_verified: isVerified,
+        verified: isVerified,
+        healer_verified_at: isVerified ? updatedAt : null,
+        verified_at: isVerified ? updatedAt : null,
+        unverified_at: isVerified ? null : updatedAt,
+        healer_verification_reason: cleanReason,
+        verification_reason: cleanReason,
+        updated_at: updatedAt,
+      });
+
+      let recipientEmail =
+        profile.email || profile.contact_email || profile.user_email || profile.userEmail || '';
+      if (!recipientEmail) {
+        try {
+          const { initAdmin } = require('../config/firebaseAdmin');
+          const authUser = await initAdmin().auth().getUser(id);
+          recipientEmail = authUser?.email || '';
+        } catch (authLookupErr) {
+          console.warn('⚠️ Could not look up healer email from Firebase Auth:', authLookupErr?.message || authLookupErr);
+        }
+      }
+
+      const emailResult = await sendHealerVerificationStatusEmail({
+        email: recipientEmail,
+        name: fullNameFromProfile(profile, ''),
+        status: nextStatus,
+        reason: cleanReason,
+      });
+
+      return res.json({
+        success: true,
+        data: {
+          id,
+          role: targetRole,
+          verified: isVerified,
+          verificationStatus: nextStatus,
+          reason: cleanReason,
+          emailSent: emailResult.emailSent,
+          emailError: emailResult.emailError,
+          updatedAt,
+        },
+      });
+    }
+
+    // Seeker verification remains email verification
     await updateDoc(profileRef, {
-      is_verified: verified,
-      verified,
-      verification_status: verified ? 'verified' : 'unverified',
-      email_verified: verified,
-      verified_at: verified ? updatedAt : null,
-      unverified_at: verified ? null : updatedAt,
+      is_verified: isVerified,
+      verified: isVerified,
+      verification_status: nextStatus,
+      email_verified: isVerified,
+      verified_at: isVerified ? updatedAt : null,
+      unverified_at: isVerified ? null : updatedAt,
       verification_reason: cleanReason,
       updated_at: updatedAt,
     });
 
-    // Best-effort sync with Firebase Auth emailVerified flag
+    // Best-effort sync with Firebase Auth emailVerified flag for seekers
     let authSynced = false;
     try {
       const { initAdmin } = require('../config/firebaseAdmin');
       const adminApp = initAdmin();
-      await adminApp.auth().updateUser(id, { emailVerified: verified });
+      await adminApp.auth().updateUser(id, { emailVerified: isVerified });
       authSynced = true;
     } catch (authErr) {
       console.warn('⚠️ Firebase Auth emailVerified sync skipped or failed:', authErr?.message || authErr);
@@ -893,8 +1104,8 @@ const updateUserVerification = (targetRole) => async (req, res) => {
       data: {
         id,
         role: targetRole,
-        verified,
-        verificationStatus: verified ? 'verified' : 'unverified',
+        verified: isVerified,
+        verificationStatus: nextStatus,
         reason: cleanReason,
         authSynced,
         updatedAt,
@@ -914,6 +1125,7 @@ module.exports = {
   updateUserSuspension,
   updateUserSoftDelete,
   updateUserVerification,
+  submitHealerVerification,
   permanentDeleteUser,
   listAuthUsers,
 };
