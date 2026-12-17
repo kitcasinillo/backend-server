@@ -1,6 +1,9 @@
 const { getDatabase } = require('../config/database');
+const { getEmailTransporter } = require('../config/email');
 const { sendEvent } = require('../utils/n8n');
 const { isAuthorizedAdmin } = require('../middleware/requireAdmin');
+const { detectRedFlags } = require('../utils/redFlagDetector');
+const { recordRedFlagAlert } = require('./redFlagController');
 const {
   collection,
   addDoc,
@@ -345,8 +348,29 @@ const getDispute = async (req, res) => {
       enrichDisputeParties(db, id, rawData, new Map()),
       loadBookingSummaryForDispute(db, rawData?.bookingId),
     ]);
+    const annotatedMessages = Array.isArray(enriched.messages)
+      ? enriched.messages.map((m) => {
+          if (!m || m.senderRole === 'admin') return m;
+          if (m.redFlagged && Array.isArray(m.redFlagCategories) && m.redFlagCategories.length > 0) {
+            return m;
+          }
+          const detection = detectRedFlags(String(m.text || ''));
+          if (!detection.flagged) return m;
+          return {
+            ...m,
+            redFlagged: true,
+            redFlagSeverity: m.redFlagSeverity || detection.severity,
+            redFlagCategories:
+              Array.isArray(m.redFlagCategories) && m.redFlagCategories.length > 0
+                ? m.redFlagCategories
+                : detection.categories,
+          };
+        })
+      : [];
+
     const responseDispute = {
       ...enriched,
+      messages: annotatedMessages,
       ...(bookingSummary
         ? {
             listingId: enriched.listingId || bookingSummary.listingId || '',
@@ -451,19 +475,27 @@ const respond = async (req, res) => {
     const nowIso = new Date().toISOString();
     const cleanStatement = typeof healerStatement === 'string' ? healerStatement.trim() : '';
     const existingMessages = Array.isArray(data.messages) ? data.messages : [];
-    const nextMessages = cleanStatement
-      ? [
-          ...existingMessages,
-          {
-            id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-            senderId: req.authUser?.uid || data.healerId || null,
-            senderRole: 'healer',
-            senderName: data.healerName || 'Healer',
-            text: cleanStatement,
-            evidenceUrl: evidence?.url || null,
-            createdAt: nowIso,
-          },
-        ]
+    const respondDetection = cleanStatement ? detectRedFlags(cleanStatement) : { flagged: false };
+    const respondMessage = cleanStatement
+      ? {
+          id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          senderId: req.authUser?.uid || data.healerId || null,
+          senderRole: 'healer',
+          senderName: data.healerName || 'Healer',
+          text: cleanStatement,
+          evidenceUrl: evidence?.url || null,
+          ...(respondDetection.flagged
+            ? {
+                redFlagged: true,
+                redFlagSeverity: respondDetection.severity,
+                redFlagCategories: respondDetection.categories,
+              }
+            : {}),
+          createdAt: nowIso,
+        }
+      : null;
+    const nextMessages = respondMessage
+      ? [...existingMessages, respondMessage]
       : existingMessages;
     const updated = {
       ...data,
@@ -476,6 +508,25 @@ const respond = async (req, res) => {
       updated.evidence = [...(data.evidence || []), { party: 'healer', ...evidence, createdAt: nowIso }];
     }
     await setDoc(ref, updated, { merge: true });
+
+    if (respondMessage && respondDetection.flagged) {
+      try {
+        await recordRedFlagAlert(db, {
+          source: 'dispute_message',
+          disputeId: id,
+          bookingId: data.bookingId || id,
+          messageId: respondMessage.id,
+          text: cleanStatement,
+          senderId: respondMessage.senderId || data.healerId || 'unknown',
+          senderName: respondMessage.senderName,
+          senderType: 'healer',
+          receiverId: data.seekerId || null,
+          receiverName: data.seekerName || null,
+        });
+      } catch (flagErr) {
+        console.warn('⚠️ Failed to record dispute red-flag alert (respond):', flagErr?.message || flagErr);
+      }
+    }
 
     try {
       await sendEvent('dispute.updated', {
@@ -563,6 +614,8 @@ const addMessage = async (req, res) => {
           : (req.authUser?.claims?.name || 'Admin Support');
 
     const nowIso = new Date().toISOString();
+    const shouldScanForRedFlags = senderRole === 'seeker' || senderRole === 'healer';
+    const detection = shouldScanForRedFlags ? detectRedFlags(rawText) : { flagged: false };
     const messageItem = {
       id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
       senderId: authUid,
@@ -570,6 +623,13 @@ const addMessage = async (req, res) => {
       senderName,
       text: rawText,
       evidenceUrl: cleanEvidenceUrl || null,
+      ...(detection.flagged
+        ? {
+            redFlagged: true,
+            redFlagSeverity: detection.severity,
+            redFlagCategories: detection.categories,
+          }
+        : {}),
       createdAt: nowIso,
     };
 
@@ -602,6 +662,25 @@ const addMessage = async (req, res) => {
     }
 
     await setDoc(ref, updated, { merge: true });
+
+    if (shouldScanForRedFlags && detection.flagged) {
+      try {
+        await recordRedFlagAlert(db, {
+          source: 'dispute_message',
+          disputeId: id,
+          bookingId: data.bookingId || id,
+          messageId: messageItem.id,
+          text: rawText,
+          senderId: authUid || (senderRole === 'healer' ? data.healerId : data.seekerId) || 'unknown',
+          senderName,
+          senderType: senderRole,
+          receiverId: senderRole === 'healer' ? (data.seekerId || null) : (data.healerId || null),
+          receiverName: senderRole === 'healer' ? (data.seekerName || null) : (data.healerName || null),
+        });
+      } catch (flagErr) {
+        console.warn('⚠️ Failed to record dispute red-flag alert (addMessage):', flagErr?.message || flagErr);
+      }
+    }
 
     try {
       await sendEvent('dispute.updated', {
@@ -781,7 +860,61 @@ const decide = async (req, res) => {
   }
 };
 
-// POST /api/disputes/:id/notify-email (trigger webhook for email notification)
+const escapeHtml = (str) =>
+  String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+const isValidEmail = (email) =>
+  typeof email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+
+async function resolvePartyEmail(db, userId, storedEmail, fallbackEmails = []) {
+  if (isValidEmail(storedEmail)) return storedEmail.trim();
+  for (const candidate of fallbackEmails) {
+    if (isValidEmail(candidate)) return candidate.trim();
+  }
+
+  if (db && userId) {
+    for (const colName of ['profiles', 'users']) {
+      try {
+        const snap = await getDoc(doc(db, colName, String(userId)));
+        if (snap.exists()) {
+          const p = snap.data() || {};
+          const candidates = [
+            p.email,
+            p.contact_email,
+            p.contactEmail,
+            p.user_email,
+            p.userEmail,
+            p.healer_email,
+            p.healerEmail,
+            p.business_email,
+          ];
+          for (const c of candidates) {
+            if (isValidEmail(c)) return c.trim();
+          }
+        }
+      } catch (e) {
+        console.warn(`⚠️ Failed to resolve ${colName} email for`, userId, e?.message || e);
+      }
+    }
+
+    try {
+      const { initAdmin } = require('../config/firebaseAdmin');
+      const authUser = await initAdmin().auth().getUser(String(userId));
+      if (isValidEmail(authUser?.email)) return authUser.email.trim();
+    } catch (e) {
+      console.warn('⚠️ Failed to resolve Firebase Auth email for', userId, e?.message || e);
+    }
+  }
+
+  return null;
+}
+
+// POST /api/disputes/:id/notify-email (send email notification directly via SMTP + emit n8n event)
 const notifyEmail = async (req, res) => {
   try {
     const db = getDatabase();
@@ -789,34 +922,232 @@ const notifyEmail = async (req, res) => {
     const id = req.params.id;
     const ref = doc(db, 'disputes', id);
     const snap = await getDoc(ref);
-    if (!snap.exists()) return res.status(404).json({ success: false, error: 'Not found' });
-    const d = snap.data();
+    if (!snap.exists()) return res.status(404).json({ success: false, error: 'Dispute not found' });
+    const d = snap.data() || {};
 
-    const [resolvedSeekerName, resolvedHealerName] = await Promise.all([
-      resolveProfileName(db, d.seekerId),
-      resolveProfileName(db, d.healerId),
+    let bookingData = null;
+    if (d.bookingId) {
+      try {
+        const bookingSnap = await getDoc(doc(db, 'bookings', String(d.bookingId)));
+        if (bookingSnap.exists()) bookingData = bookingSnap.data() || {};
+      } catch (bookingErr) {
+        console.warn('⚠️ Could not load booking for dispute email lookup:', bookingErr?.message || bookingErr);
+      }
+    }
+
+    let listingData = null;
+    const listingId = d.listingId || bookingData?.listingId || bookingData?.listing_id;
+    if (listingId) {
+      try {
+        const listingSnap = await getDoc(doc(db, 'listings', String(listingId)));
+        if (listingSnap.exists()) listingData = listingSnap.data() || {};
+      } catch (listingErr) {
+        console.warn('⚠️ Could not load listing for dispute email lookup:', listingErr?.message || listingErr);
+      }
+    }
+
+    const effectiveSeekerId = d.seekerId || bookingData?.seekerId || bookingData?.seeker_id || null;
+    const effectiveHealerId = d.healerId || bookingData?.healerId || bookingData?.healer_id || listingData?.healerId || listingData?.userId || null;
+
+    const [resolvedSeekerName, resolvedHealerName, seekerEmail, healerEmail] = await Promise.all([
+      resolveProfileName(db, effectiveSeekerId),
+      resolveProfileName(db, effectiveHealerId),
+      resolvePartyEmail(db, effectiveSeekerId, d.seekerEmail, [
+        bookingData?.seekerEmail,
+        bookingData?.seeker_email,
+        bookingData?.customerEmail,
+      ]),
+      resolvePartyEmail(db, effectiveHealerId, d.healerEmail, [
+        bookingData?.healerEmail,
+        bookingData?.healer_email,
+        listingData?.healerEmail,
+        listingData?.contactEmail,
+        listingData?.hostEmail,
+        listingData?.email,
+      ]),
     ]);
-    const seekerName = d.seekerName || resolvedSeekerName || null;
-    const healerName = d.healerName || resolvedHealerName || null;
-    const payload = {
-      id,
-      bookingId: d.bookingId,
-      type: d.type,
-      status: d.status,
-      severity: d.severity,
-      requestedAmount: d.requestedAmount,
-      currency: d.currency,
-      seekerName,
-      healerName,
-      seeker: { id: d.seekerId, email: d.seekerEmail },
-      healer: { id: d.healerId, email: d.healerEmail },
-      submittedAt: d.submittedAt,
-      decision: d.decision || null
+
+    const seekerName = d.seekerName || resolvedSeekerName || 'Seeker';
+    const healerName = d.healerName || resolvedHealerName || 'Healer';
+
+    // Backfill resolved emails on the dispute doc if missing
+    const emailBackfill = {};
+    if (!d.seekerEmail && seekerEmail) emailBackfill.seekerEmail = seekerEmail;
+    if (!d.healerEmail && healerEmail) emailBackfill.healerEmail = healerEmail;
+    if (Object.keys(emailBackfill).length > 0) {
+      try {
+        await updateDoc(ref, emailBackfill);
+      } catch (backfillErr) {
+        console.warn('⚠️ Failed to backfill dispute emails:', backfillErr?.message || backfillErr);
+      }
+    }
+
+    const recipients = [];
+    const missingParties = [];
+    if (seekerEmail) {
+      recipients.push({ role: 'seeker', email: seekerEmail, name: seekerName });
+    } else {
+      missingParties.push('seeker');
+    }
+    if (healerEmail) {
+      recipients.push({ role: 'healer', email: healerEmail, name: healerName });
+    } else {
+      missingParties.push('healer');
+    }
+
+    if (recipients.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'No valid email addresses were found for the seeker or healer on this dispute.',
+      });
+    }
+
+    const transporter = getEmailTransporter();
+    const fromEmail = process.env.EMAIL_USER;
+    if (!transporter || !fromEmail) {
+      return res.status(503).json({
+        success: false,
+        error: 'Email service is not configured on the server (missing EMAIL_USER / transporter).',
+      });
+    }
+
+    const statusLabels = {
+      open: 'Open',
+      in_review: 'In Review',
+      awaiting_evidence: 'Awaiting Evidence',
+      resolved: 'Resolved',
+      resolved_refunded: 'Resolved (Refunded)',
+      resolved_partial_refund: 'Resolved (Partial Refund)',
+      resolved_credit: 'Resolved (Platform Credit)',
+      denied: 'Denied',
     };
-    const result = await sendEvent('dispute.email', payload, { meta: { source: 'backend:disputeController' } });
-    return res.json({ success: true, result });
+    const statusLabel = statusLabels[d.status] || String(d.status || 'Open').replace(/_/g, ' ');
+    const bookingRef = d.bookingId ? `#${String(d.bookingId)}` : 'N/A';
+    const seekerAppUrl = (
+      process.env.SEEKER_APP_URL || 'https://seekers.ultrahealers.com'
+    ).replace(/\/+$/, '');
+    const healerAppUrl = (
+      process.env.HEALER_APP_URL || 'https://healers.ultrahealers.com'
+    ).replace(/\/+$/, '');
+    const isRetreatBooking = Boolean(
+      bookingData?.bookingType === 'retreat' ||
+      bookingData?.type === 'retreat' ||
+      bookingData?.retreatId ||
+      d.retreatId
+    );
+
+    const decisionNote = d.decision?.notes ? String(d.decision.notes).trim() : '';
+    const latestMessage = Array.isArray(d.messages) && d.messages.length > 0
+      ? d.messages[d.messages.length - 1]
+      : null;
+
+    const sentTo = [];
+    const failed = [];
+
+    for (const recipient of recipients) {
+      const actionUrl = recipient.role === 'healer'
+        ? `${healerAppUrl}/disputes/${encodeURIComponent(id)}`
+        : d.bookingId
+          ? `${seekerAppUrl}/${isRetreatBooking ? 'retreats/bookings' : 'bookings'}/${encodeURIComponent(String(d.bookingId))}`
+          : `${seekerAppUrl}/bookings`;
+
+      const greetingPlain = `Hi ${recipient.name},`;
+      const subject = `UltraHealers Dispute Update (${statusLabel}) - Booking ${bookingRef}`;
+
+      const extraBlockHtml = decisionNote
+        ? `<div style="margin: 16px 0; padding: 14px 16px; background: #f8fafc; border-left: 4px solid #01A3B4; border-radius: 6px; color: #334155; font-size: 14px; line-height: 1.6;"><strong>Resolution Note:</strong><br/>${escapeHtml(decisionNote).replace(/\n/g, '<br/>')}</div>`
+        : latestMessage?.text
+          ? `<div style="margin: 16px 0; padding: 14px 16px; background: #f8fafc; border-left: 4px solid #01A3B4; border-radius: 6px; color: #334155; font-size: 14px; line-height: 1.6;"><strong>Latest Update (${escapeHtml(latestMessage.senderName || latestMessage.senderRole || 'Support')}):</strong><br/>${escapeHtml(String(latestMessage.text).slice(0, 600)).replace(/\n/g, '<br/>')}</div>`
+          : '';
+
+      const extraBlockText = decisionNote
+        ? `\nResolution Note:\n${decisionNote}\n`
+        : latestMessage?.text
+          ? `\nLatest Update (${latestMessage.senderName || latestMessage.senderRole || 'Support'}):\n${String(latestMessage.text).slice(0, 600)}\n`
+          : '';
+
+      const html = `
+        <div style="font-family: Arial, Helvetica, sans-serif; max-width: 580px; margin: 0 auto; padding: 24px; color: #1e293b;">
+          <h2 style="margin: 0 0 14px; color: #0f172a; font-size: 20px;">Dispute Case Update</h2>
+          <p style="margin: 0 0 14px; color: #334155; line-height: 1.6;">${escapeHtml(greetingPlain)}</p>
+          <p style="margin: 0 0 14px; color: #334155; line-height: 1.6;">
+            There is an update regarding dispute case <strong>#${escapeHtml(id)}</strong> for booking <strong>${escapeHtml(bookingRef)}</strong>.
+          </p>
+          <p style="margin: 0 0 14px; color: #334155; line-height: 1.6;">
+            <strong>Current Status:</strong> <span style="color: #01A3B4; font-weight: 600;">${escapeHtml(statusLabel)}</span>
+          </p>
+          ${extraBlockHtml}
+          <p style="margin: 22px 0;">
+            <a href="${escapeHtml(actionUrl)}" style="display: inline-block; background-color: #01A3B4; color: #ffffff; text-decoration: none; padding: 12px 22px; border-radius: 8px; font-weight: 600; font-size: 14px;">
+              View Dispute Details
+            </a>
+          </p>
+          <p style="margin: 18px 0 0; color: #64748b; font-size: 13px;">
+            Warm regards,<br/>UltraHealers Support Team
+          </p>
+        </div>
+      `;
+
+      const text = `${greetingPlain}\n\nThere is an update regarding dispute case #${id} for booking ${bookingRef}.\nCurrent Status: ${statusLabel}\n${extraBlockText}\nView Dispute Details: ${actionUrl}\n\nWarm regards,\nUltraHealers Support Team`;
+
+      try {
+        await transporter.sendMail({
+          from: `UltraHealers <${fromEmail}>`,
+          replyTo: fromEmail,
+          to: recipient.email,
+          subject,
+          text,
+          html,
+        });
+        sentTo.push({ role: recipient.role, email: recipient.email });
+      } catch (mailErr) {
+        console.error(`❌ Failed to send dispute email to ${recipient.role} (${recipient.email}):`, mailErr);
+        failed.push({ role: recipient.role, email: recipient.email, error: mailErr?.message || 'Send failed' });
+      }
+    }
+
+    // Best-effort n8n event for any external automation/logging
+    try {
+      await sendEvent('dispute.email', {
+        id,
+        bookingId: d.bookingId,
+        type: d.type,
+        status: d.status,
+        severity: d.severity,
+        requestedAmount: d.requestedAmount,
+        currency: d.currency,
+        seekerName,
+        healerName,
+        seeker: { id: d.seekerId, email: seekerEmail },
+        healer: { id: d.healerId, email: healerEmail },
+        submittedAt: d.submittedAt,
+        decision: d.decision || null,
+      }, { meta: { source: 'backend:disputeController' } });
+    } catch (n8nErr) {
+      console.warn('⚠️ Failed to emit dispute.email webhook:', n8nErr?.message || n8nErr);
+    }
+
+    if (sentTo.length === 0) {
+      return res.status(502).json({
+        success: false,
+        error: failed[0]?.error || 'Failed to deliver dispute notification emails.',
+        failed,
+      });
+    }
+
+    const missingNote = missingParties.length > 0
+      ? ` (No email found for: ${missingParties.join(', ')})`
+      : '';
+
+    return res.json({
+      success: true,
+      sentTo,
+      failed,
+      missingParties,
+      message: `Email notification sent to ${sentTo.map((r) => `${r.role} (${r.email})`).join(' and ')}.${missingNote}`,
+    });
   } catch (err) {
-    console.error('❌ Error notifying email webhook:', err);
+    console.error('❌ Error sending dispute email notification:', err);
     res.status(500).json({ success: false, error: err.message });
   }
 };

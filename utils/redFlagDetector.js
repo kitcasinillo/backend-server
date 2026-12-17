@@ -99,7 +99,7 @@ const RULES = [
   {
     category: 'social_handle',
     patterns: [
-      /\b(?:whatsapp|whats\s*app|telegram|snapchat|instagram|facebook|messenger|wechat|viber|skype|discord)\b/gi,
+      /\b(?:whatsapp|whats[\s-]*app|telegram|snapchat|instagram|facebook|messenger|wechat|viber|skype|discord)\b/gi,
       /\b(?:ig|fb|sc|wa|insta)\s*[:@]\s*[a-z0-9._-]{2,30}\b/gi,
       /\b(?:dm\s+me|hit\s+me\s+up\s+on|find\s+me\s+on|message\s+me\s+on)\b/gi,
       /(?<![a-z0-9._%+-])@[a-z0-9._]{3,30}\b/gi,

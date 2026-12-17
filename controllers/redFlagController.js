@@ -27,6 +27,8 @@ const toIso = (value) => {
 
 const serializeAlert = (id, data = {}) => ({
   id,
+  source: data.source === 'dispute_message' ? 'dispute_message' : 'chat',
+  disputeId: data.disputeId ? String(data.disputeId) : null,
   bookingId: String(data.bookingId || ''),
   messageId: data.messageId ? String(data.messageId) : null,
   text: String(data.text || ''),
@@ -49,12 +51,68 @@ const serializeAlert = (id, data = {}) => ({
 });
 
 /**
+ * Reusable helper to scan a message and persist a red-flag alert if triggered.
+ */
+async function recordRedFlagAlert(db, {
+  source = 'chat',
+  disputeId = null,
+  bookingId = '',
+  messageId = null,
+  text,
+  senderId,
+  senderName = 'Unknown User',
+  senderType = 'seeker',
+  receiverId = null,
+  receiverName = null,
+  bookingPaymentStatus = null,
+}) {
+  const detection = detectRedFlags(String(text || ''));
+  if (!detection.flagged) {
+    return { flagged: false, detection };
+  }
+
+  const now = new Date().toISOString();
+  const alertPayload = {
+    source: source === 'dispute_message' ? 'dispute_message' : 'chat',
+    disputeId: disputeId ? String(disputeId) : null,
+    bookingId: String(bookingId || ''),
+    messageId: messageId ? String(messageId) : null,
+    text: String(text),
+    senderId: String(senderId || 'unknown'),
+    senderName: String(senderName || 'Unknown User'),
+    senderType: senderType === 'healer' ? 'healer' : 'seeker',
+    receiverId: receiverId ? String(receiverId) : null,
+    receiverName: receiverName ? String(receiverName) : null,
+    bookingPaymentStatus: bookingPaymentStatus ? String(bookingPaymentStatus) : null,
+    severity: detection.severity,
+    categories: detection.categories,
+    matches: detection.matches,
+    status: 'open',
+    adminNotes: '',
+    actionTaken: 'none',
+    reviewedBy: null,
+    reviewedAt: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const docRef = await addDoc(collection(db, RED_FLAGS_COLLECTION), alertPayload);
+  return {
+    flagged: true,
+    alertId: docRef.id,
+    detection,
+  };
+}
+
+/**
  * POST /api/moderation/red-flags/scan
  * Independently scans a sent chat message and records a red-flag alert if triggered.
  */
 async function scanAndFlagMessage(req, res) {
   try {
     const {
+      source = 'chat',
+      disputeId = null,
       bookingId,
       messageId = null,
       text,
@@ -82,15 +140,6 @@ async function scanAndFlagMessage(req, res) {
       });
     }
 
-    const detection = detectRedFlags(String(text));
-
-    if (!detection.flagged) {
-      return res.status(200).json({
-        success: true,
-        flagged: false,
-      });
-    }
-
     const db = getDatabase();
     if (!db) {
       return res.status(503).json({
@@ -99,38 +148,34 @@ async function scanAndFlagMessage(req, res) {
       });
     }
 
-    const now = new Date().toISOString();
-    const alertPayload = {
-      bookingId: String(bookingId),
-      messageId: messageId ? String(messageId) : null,
+    const recorded = await recordRedFlagAlert(db, {
+      source,
+      disputeId,
+      bookingId,
+      messageId,
       text: String(text),
-      senderId: String(verifiedSenderId),
-      senderName: String(senderName || 'Unknown User'),
-      senderType: senderType === 'healer' ? 'healer' : 'seeker',
-      receiverId: receiverId ? String(receiverId) : null,
-      receiverName: receiverName ? String(receiverName) : null,
-      bookingPaymentStatus: bookingPaymentStatus ? String(bookingPaymentStatus) : null,
-      severity: detection.severity,
-      categories: detection.categories,
-      matches: detection.matches,
-      status: 'open',
-      adminNotes: '',
-      actionTaken: 'none',
-      reviewedBy: null,
-      reviewedAt: null,
-      createdAt: now,
-      updatedAt: now,
-    };
+      senderId: verifiedSenderId,
+      senderName,
+      senderType,
+      receiverId,
+      receiverName,
+      bookingPaymentStatus,
+    });
 
-    const docRef = await addDoc(collection(db, RED_FLAGS_COLLECTION), alertPayload);
+    if (!recorded.flagged) {
+      return res.status(200).json({
+        success: true,
+        flagged: false,
+      });
+    }
 
     return res.status(201).json({
       success: true,
       flagged: true,
-      alertId: docRef.id,
-      severity: detection.severity,
-      categories: detection.categories,
-      warningMessage: detection.warningMessage,
+      alertId: recorded.alertId,
+      severity: recorded.detection.severity,
+      categories: recorded.detection.categories,
+      warningMessage: recorded.detection.warningMessage,
     });
   } catch (error) {
     console.error('❌ Error scanning message for red flags:', error);
@@ -196,6 +241,7 @@ async function listRedFlags(req, res) {
         (a) =>
           a.senderName.toLowerCase().includes(q) ||
           a.bookingId.toLowerCase().includes(q) ||
+          (a.disputeId && a.disputeId.toLowerCase().includes(q)) ||
           a.text.toLowerCase().includes(q) ||
           a.id.toLowerCase().includes(q)
       );
@@ -359,6 +405,7 @@ async function deleteRedFlag(req, res) {
 }
 
 module.exports = {
+  recordRedFlagAlert,
   scanAndFlagMessage,
   listRedFlags,
   getRedFlagsSummary,
