@@ -1,4 +1,5 @@
 const express = require('express');
+const { requireAdmin } = require('../middleware/requireAdmin');
 const {
   listHealers,
   listSeekers,
@@ -13,18 +14,18 @@ const {
 
 const router = express.Router();
 
-router.get('/users/auth-list', listAuthUsers);
-router.get('/users/healers', listHealers);
-router.get('/users/healers/:id', getHealerDetail);
-router.patch('/users/healers/:id/suspension', updateUserSuspension('healer'));
-router.patch('/users/healers/:id/soft-delete', updateUserSoftDelete('healer'));
-router.patch('/users/healers/:id/verification', updateUserVerification('healer'));
-router.delete('/users/healers/:id/permanent', permanentDeleteUser('healer'));
-router.get('/users/seekers', listSeekers);
-router.get('/users/seekers/:id', getSeekerDetail);
-router.patch('/users/seekers/:id/suspension', updateUserSuspension('seeker'));
-router.patch('/users/seekers/:id/soft-delete', updateUserSoftDelete('seeker'));
-router.patch('/users/seekers/:id/verification', updateUserVerification('seeker'));
-router.delete('/users/seekers/:id/permanent', permanentDeleteUser('seeker'));
+router.get('/users/auth-list', requireAdmin, listAuthUsers);
+router.get('/users/healers', requireAdmin, listHealers);
+router.get('/users/healers/:id', requireAdmin, getHealerDetail);
+router.patch('/users/healers/:id/suspension', requireAdmin, updateUserSuspension('healer'));
+router.patch('/users/healers/:id/soft-delete', requireAdmin, updateUserSoftDelete('healer'));
+router.patch('/users/healers/:id/verification', requireAdmin, updateUserVerification('healer'));
+router.delete('/users/healers/:id/permanent', requireAdmin, permanentDeleteUser('healer'));
+router.get('/users/seekers', requireAdmin, listSeekers);
+router.get('/users/seekers/:id', requireAdmin, getSeekerDetail);
+router.patch('/users/seekers/:id/suspension', requireAdmin, updateUserSuspension('seeker'));
+router.patch('/users/seekers/:id/soft-delete', requireAdmin, updateUserSoftDelete('seeker'));
+router.patch('/users/seekers/:id/verification', requireAdmin, updateUserVerification('seeker'));
+router.delete('/users/seekers/:id/permanent', requireAdmin, permanentDeleteUser('seeker'));
 
 module.exports = router;

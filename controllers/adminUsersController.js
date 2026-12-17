@@ -2,6 +2,7 @@ const { collection, deleteDoc, doc, getDoc, getDocs, limit, query, updateDoc, wh
 const { getDatabase } = require('../config/database');
 const { getEmailTransporter } = require('../config/email');
 const { getProfileRoles, queryProfilesByRole } = require('../utils/profileRoles');
+const { isActiveOrUnfinishedBooking } = require('../utils/bookingStatus');
 const {
   VALID_HEALER_VERIFICATION_STATUSES,
   getHealerVerificationStatus,
@@ -10,8 +11,24 @@ const {
 
 const PROFILES_COLLECTION = 'profiles';
 const BOOKINGS_COLLECTION = 'bookings';
+const RETREAT_BOOKINGS_COLLECTION = 'retreat_bookings';
 const LISTINGS_COLLECTION = 'listings';
 const RETREAT_LISTINGS_COLLECTION = 'retreat_listings';
+
+const queryDocsByHealerOwnership = async (db, collectionName, healerId) => {
+  const [byHealerId, byHostId, byUserId] = await Promise.all([
+    getDocs(query(collection(db, collectionName), where('healerId', '==', healerId))),
+    getDocs(query(collection(db, collectionName), where('hostId', '==', healerId))),
+    getDocs(query(collection(db, collectionName), where('userId', '==', healerId))),
+  ]);
+  const deduped = new Map();
+  for (const snap of [byHealerId, byHostId, byUserId]) {
+    for (const d of snap.docs || []) {
+      if (!deduped.has(d.id)) deduped.set(d.id, d);
+    }
+  }
+  return Array.from(deduped.values());
+};
 
 const isActiveListingStatus = (status) => {
   const normalized = String(status || '').toLowerCase().trim();
@@ -22,10 +39,10 @@ const syncHealerContentStatus = async (db, healerId, { shouldDisable, reason, up
   const result = { affectedListings: 0, affectedRetreats: 0 };
 
   const processCollection = async (collectionName, counterKey) => {
-    const snap = await getDocs(query(collection(db, collectionName), where('healerId', '==', healerId)));
+    const ownedDocs = await queryDocsByHealerOwnership(db, collectionName, healerId);
     const updates = [];
 
-    for (const itemDoc of snap.docs) {
+    for (const itemDoc of ownedDocs) {
       const data = itemDoc.data() || {};
       if (shouldDisable) {
         if (isActiveListingStatus(data.status)) {
@@ -150,12 +167,69 @@ const userStatusFromProfile = (data = {}, role = null) => {
 };
 
 const isProfileVerified = (data = {}) => {
+  if (typeof data.seeker_verified === 'boolean') return data.seeker_verified;
+  const seekerStatus = String(data.seeker_verification_status || '').toLowerCase().trim();
+  if (seekerStatus === 'verified') return true;
+  if (seekerStatus === 'unverified' || seekerStatus === 'rejected' || seekerStatus === 'pending') return false;
+  if (typeof data.email_verified === 'boolean') return data.email_verified;
   const status = String(data.verification_status || '').toLowerCase().trim();
   if (status === 'verified') return true;
   if (status === 'unverified' || status === 'rejected' || status === 'pending') return false;
   if (typeof data.is_verified === 'boolean') return data.is_verified;
   if (typeof data.verified === 'boolean') return data.verified;
-  return Boolean(data.email_verified);
+  return false;
+};
+
+const buildCounterpartRoleMigration = (previous = {}, targetRole) => {
+  const otherRole = targetRole === 'healer' ? 'seeker' : 'healer';
+  const roles = getProfileRoles(previous);
+  if (!roles.includes(otherRole)) return {};
+
+  const hasOtherScopedState =
+    previous[`${otherRole}_status`] !== undefined ||
+    previous[`${otherRole}_suspended`] !== undefined ||
+    previous[`${otherRole}_deleted`] !== undefined;
+  if (hasOtherScopedState) return {};
+
+  const otherCurrent = userStatusFromProfile(previous, otherRole);
+  if (otherCurrent === 'Deleted') {
+    return {
+      [`${otherRole}_status`]: 'deleted',
+      [`${otherRole}_deleted`]: true,
+      [`${otherRole}_suspended`]: false,
+    };
+  }
+  if (otherCurrent === 'Suspended') {
+    return {
+      [`${otherRole}_status`]: 'suspended',
+      [`${otherRole}_suspended`]: true,
+      [`${otherRole}_deleted`]: false,
+    };
+  }
+  return {
+    [`${otherRole}_status`]: 'active',
+    [`${otherRole}_suspended`]: false,
+    [`${otherRole}_deleted`]: false,
+  };
+};
+
+const revokeTokensIfAllRolesRestricted = async (uid, mergedProfile) => {
+  const roles = getProfileRoles(mergedProfile);
+  const rolesToCheck = roles.length > 0 ? roles : ['healer', 'seeker'];
+  const allRestricted = rolesToCheck.every((role) => {
+    const st = userStatusFromProfile(mergedProfile, role);
+    return st === 'Suspended' || st === 'Deleted';
+  });
+  if (!allRestricted) return false;
+
+  try {
+    const { initAdmin } = require('../config/firebaseAdmin');
+    await initAdmin().auth().revokeRefreshTokens(uid);
+    return true;
+  } catch (err) {
+    console.warn('⚠️ Failed to revoke refresh tokens for restricted user:', err?.message || err);
+    return false;
+  }
 };
 
 const mapHealerListItem = (profileDoc) => {
@@ -198,21 +272,74 @@ const mapSeekerListItem = (profileDoc, authDisplayName = null) => {
   };
 };
 
-const buildBookingSummary = (bookingDoc) => {
+const inferBookingType = (data = {}, defaultType = 'session') => {
+  if (data.bookingType) return String(data.bookingType).toLowerCase() === 'retreat' ? 'retreat' : 'session';
+  if (data.type) return String(data.type).toLowerCase() === 'retreat' ? 'retreat' : 'session';
+  if (data.retreatListingId || data.retreatId) return 'retreat';
+  if (defaultType === 'retreat') return 'retreat';
+  const joined = [data.format, data.modality, data.listingTitle, data.title].filter(Boolean).join(' ').toLowerCase();
+  return joined.includes('retreat') ? 'retreat' : 'session';
+};
+
+const summarizeBookingStatus = (status) => {
+  if (typeof status === 'string' && status.trim()) return status.trim().toLowerCase();
+  if (status && typeof status === 'object') {
+    if (status.refunded === true || String(status.state || '').toLowerCase() === 'refunded') return 'refunded';
+    if (
+      status['booking-cancelled'] === true ||
+      status['cancelled-by-healer'] === true ||
+      status['cancelled-by-seeker'] === true ||
+      String(status.state || '').toLowerCase() === 'cancelled'
+    ) {
+      return 'cancelled';
+    }
+    if (status['booking-marked-as-complete-by-healer'] || status['booking-marked-as-complete-by-seeker']) return 'completed';
+    if (status['booking-confirmed-by-healer']) return 'confirmed';
+    if (status['invite-email-to-healer'] || status['invite-email-to-seeker']) return 'pending_confirmation';
+    if (status.state) return String(status.state).toLowerCase();
+    return 'created';
+  }
+  return 'unknown';
+};
+
+const toTimestampMs = (iso) => {
+  if (!iso) return 0;
+  const ms = new Date(iso).getTime();
+  return Number.isNaN(ms) ? 0 : ms;
+};
+
+const buildBookingSummary = (bookingDoc, options = {}) => {
+  const { defaultType = 'session', seekerNameMap = null } = options;
   const d = bookingDoc.data() || {};
+  const bookingType = inferBookingType(d, defaultType);
+  const seekerId = d.seekerId || d.seeker_id || d.userId || null;
+  const resolvedSeekerName =
+    d.seekerName ||
+    d.seeker_name ||
+    (seekerNameMap && seekerId ? seekerNameMap.get(seekerId) : null) ||
+    null;
+
   return {
     id: bookingDoc.id,
-    listingId: d.listingId || null,
-    title: d.title || d.listingTitle || d.serviceName || d.sessionType || 'Booking',
-    status: d.status?.state || d.status || 'unknown',
+    bookingType,
+    listingId: d.listingId || d.retreatListingId || null,
+    title:
+      d.title ||
+      d.listingTitle ||
+      d.retreatTitle ||
+      d.serviceName ||
+      d.sessionType ||
+      (bookingType === 'retreat' ? 'Retreat Booking' : 'Session Booking'),
+    status: summarizeBookingStatus(d.status),
+    paymentStatus: d.paymentStatus || d.payment_status || null,
     amount: toNumber(d.amount || d.totalAmount || d.price || d.paymentAmount, 0),
     currency: d.currency || 'USD',
-    sessionDate: toIsoOrNull(d.sessionDate || d.session_date || d.date),
+    sessionDate: toIsoOrNull(d.sessionDate || d.session_date || d.startDate || d.date),
     createdAt: toIsoOrNull(d.created_at || d.createdAt),
-    healerId: d.healerId || null,
-    healerName: d.healerName || null,
-    seekerId: d.seekerId || null,
-    seekerName: d.seekerName || null,
+    healerId: d.healerId || d.hostId || null,
+    healerName: d.healerName || d.hostName || null,
+    seekerId,
+    seekerName: resolvedSeekerName,
   };
 };
 
@@ -362,15 +489,68 @@ const getHealerDetail = async (req, res) => {
 
     const profile = profileSnap.data() || {};
     
-    // Fetch all bookings to calculate real total earned (more accurate than profile fields)
-    const allBookingsSnap = await getDocs(query(collection(db, BOOKINGS_COLLECTION), where('healerId', '==', id)));
-    const totalEarnedFromBookings = allBookingsSnap.docs.reduce((sum, doc) => {
-      const d = doc.data();
+    // Fetch all session & retreat bookings associated with this healer (without arbitrary limit before sorting)
+    const [sessionBookingsSnap, retreatByHealerSnap, retreatByHostSnap] = await Promise.all([
+      getDocs(query(collection(db, BOOKINGS_COLLECTION), where('healerId', '==', id))),
+      getDocs(query(collection(db, RETREAT_BOOKINGS_COLLECTION), where('healerId', '==', id))),
+      getDocs(query(collection(db, RETREAT_BOOKINGS_COLLECTION), where('hostId', '==', id))),
+    ]);
+
+    const combinedBookingEntries = [];
+    const seenBookingIds = new Set();
+
+    for (const bookingDoc of sessionBookingsSnap.docs || []) {
+      if (!seenBookingIds.has(bookingDoc.id)) {
+        seenBookingIds.add(bookingDoc.id);
+        combinedBookingEntries.push({ doc: bookingDoc, defaultType: 'session' });
+      }
+    }
+    for (const snap of [retreatByHealerSnap, retreatByHostSnap]) {
+      for (const bookingDoc of snap.docs || []) {
+        if (!seenBookingIds.has(bookingDoc.id)) {
+          seenBookingIds.add(bookingDoc.id);
+          combinedBookingEntries.push({ doc: bookingDoc, defaultType: 'retreat' });
+        }
+      }
+    }
+
+    const totalEarnedFromBookings = combinedBookingEntries.reduce((sum, entry) => {
+      const d = entry.doc.data() || {};
       return sum + toNumber(d.amount || d.totalAmount || d.price || d.paymentAmount, 0);
     }, 0);
 
-    const bookingSnap = await getDocs(query(collection(db, BOOKINGS_COLLECTION), where('healerId', '==', id), limit(100)));
-    const bookings = bookingSnap.docs.map(buildBookingSummary).sort((a, b) => String(b.sessionDate || b.createdAt || '').localeCompare(String(a.sessionDate || a.createdAt || '')));
+    // Resolve seeker display names for any bookings that only store seekerId
+    const missingSeekerIds = Array.from(
+      new Set(
+        combinedBookingEntries
+          .map(({ doc: bDoc }) => bDoc.data() || {})
+          .filter((d) => !d.seekerName && !d.seeker_name && (d.seekerId || d.seeker_id || d.userId))
+          .map((d) => d.seekerId || d.seeker_id || d.userId)
+      )
+    );
+
+    const seekerNameMap = new Map();
+    if (missingSeekerIds.length > 0) {
+      const seekerSnaps = await Promise.all(
+        missingSeekerIds.map((sid) => getDoc(doc(db, PROFILES_COLLECTION, sid)).catch(() => null))
+      );
+      seekerSnaps.forEach((snap, idx) => {
+        if (snap && snap.exists()) {
+          seekerNameMap.set(missingSeekerIds[idx], fullNameFromProfile(snap.data() || {}, 'Seeker'));
+        }
+      });
+    }
+
+    const bookings = combinedBookingEntries
+      .map(({ doc: bookingDoc, defaultType }) =>
+        buildBookingSummary(bookingDoc, { defaultType, seekerNameMap })
+      )
+      .sort((a, b) => {
+        const bTime = toTimestampMs(b.createdAt) || toTimestampMs(b.sessionDate);
+        const aTime = toTimestampMs(a.createdAt) || toTimestampMs(a.sessionDate);
+        if (bTime !== aTime) return bTime - aTime;
+        return String(b.sessionDate || b.createdAt || '').localeCompare(String(a.sessionDate || a.createdAt || ''));
+      });
 
     const verificationStatus = getHealerVerificationStatus(profile);
     const result = {
@@ -402,6 +582,7 @@ const getHealerDetail = async (req, res) => {
       stripeAccountId: profile.stripe_account_id || '',
       stripeStatus: profile.stripe_connect_status === 'active' ? 'Active' : (profile.stripe_account_id ? 'Connected' : 'Not Connected'),
       rawProfile: profile,
+      totalBookings: bookings.length,
       recentBookings: bookings,
     };
 
@@ -445,6 +626,7 @@ const getSeekerDetail = async (req, res) => {
       joinedDate: toIsoOrNull(profile.created_at || profile.createdAt || profile.joined_at),
       bio: profile.bio || profile.about || '',
       rawProfile: profile,
+      totalBookings: bookings.length,
       recentBookings: bookings,
     };
 
@@ -478,8 +660,10 @@ const updateUserSuspension = (targetRole) => async (req, res) => {
     const isRoleDeleted = previous[`${targetRole}_deleted`] === true || String(previous[`${targetRole}_status`] || '').toLowerCase() === 'deleted';
     const nextStatus = isRoleDeleted ? 'deleted' : (suspended ? 'suspended' : 'active');
     const updatedAt = new Date().toISOString();
+    const counterpartMigration = buildCounterpartRoleMigration(previous, targetRole);
 
-    await updateDoc(profileRef, {
+    const patch = {
+      ...counterpartMigration,
       [`${targetRole}_status`]: nextStatus,
       [`${targetRole}_suspended`]: suspended,
       [`${targetRole}_suspension_reason`]: suspended ? reason : null,
@@ -493,7 +677,13 @@ const updateUserSuspension = (targetRole) => async (req, res) => {
       deleted: false,
       is_deleted: false,
       updated_at: updatedAt,
-    });
+    };
+
+    await updateDoc(profileRef, patch);
+
+    const tokensRevoked = suspended
+      ? await revokeTokensIfAllRolesRestricted(id, { ...previous, ...patch })
+      : false;
 
     const contentSync = targetRole === 'healer'
       ? await syncHealerContentStatus(db, id, {
@@ -512,6 +702,7 @@ const updateUserSuspension = (targetRole) => async (req, res) => {
         status: isRoleDeleted ? 'Deleted' : (suspended ? 'Suspended' : 'Active'),
         suspended,
         reason: suspended ? reason : null,
+        tokensRevoked,
         updatedAt,
         ...contentSync,
       },
@@ -520,6 +711,46 @@ const updateUserSuspension = (targetRole) => async (req, res) => {
     console.error('❌ Error updating admin user suspension:', error);
     return res.status(500).json({ success: false, error: error.message });
   }
+};
+
+const countActiveBookingsForUserRole = async (db, userId, targetRole) => {
+  const sessionSnap = await getDocs(
+    query(
+      collection(db, BOOKINGS_COLLECTION),
+      where(targetRole === 'healer' ? 'healerId' : 'seekerId', '==', userId)
+    )
+  );
+
+  const retreatDocsMap = new Map();
+  if (targetRole === 'healer') {
+    const [byHealerId, byHostId] = await Promise.all([
+      getDocs(query(collection(db, RETREAT_BOOKINGS_COLLECTION), where('healerId', '==', userId))),
+      getDocs(query(collection(db, RETREAT_BOOKINGS_COLLECTION), where('hostId', '==', userId))),
+    ]);
+    for (const snap of [byHealerId, byHostId]) {
+      for (const d of snap.docs || []) {
+        if (!retreatDocsMap.has(d.id)) retreatDocsMap.set(d.id, d);
+      }
+    }
+  } else {
+    const bySeekerId = await getDocs(
+      query(collection(db, RETREAT_BOOKINGS_COLLECTION), where('seekerId', '==', userId))
+    );
+    for (const d of bySeekerId.docs || []) {
+      if (!retreatDocsMap.has(d.id)) retreatDocsMap.set(d.id, d);
+    }
+  }
+
+  const activeSessionCount = (sessionSnap.docs || []).filter((d) => isActiveOrUnfinishedBooking(d.data())).length;
+  const activeRetreatCount = Array.from(retreatDocsMap.values()).filter((d) =>
+    isActiveOrUnfinishedBooking(d.data())
+  ).length;
+
+  return {
+    activeBookingCount: activeSessionCount + activeRetreatCount,
+    activeSessionCount,
+    activeRetreatCount,
+  };
 };
 
 const updateUserSoftDelete = (targetRole) => async (req, res) => {
@@ -540,14 +771,28 @@ const updateUserSoftDelete = (targetRole) => async (req, res) => {
       return res.status(404).json({ success: false, error: 'User not found' });
     }
 
+    // Block soft-deletion if active/unfinished session or retreat bookings exist for this role
+    if (deleted) {
+      const { activeBookingCount } = await countActiveBookingsForUserRole(db, id, targetRole);
+      if (activeBookingCount > 0) {
+        return res.status(409).json({
+          success: false,
+          error: `Cannot soft-delete ${targetRole} while ${activeBookingCount} active or unfinished booking(s) exist.`,
+          activeBookingCount,
+        });
+      }
+    }
+
     const previous = profileSnap.data() || {};
     const previousStatus = userStatusFromProfile(previous, targetRole);
     const wasRoleSuspended = previous[`${targetRole}_suspended`] === true;
     const restoredStatus = wasRoleSuspended ? 'suspended' : 'active';
     const nextStatus = deleted ? 'deleted' : restoredStatus;
     const updatedAt = new Date().toISOString();
+    const counterpartMigration = buildCounterpartRoleMigration(previous, targetRole);
 
-    await updateDoc(profileRef, {
+    const patch = {
+      ...counterpartMigration,
       [`${targetRole}_status`]: nextStatus,
       [`${targetRole}_deleted`]: deleted,
       [`${targetRole}_deletion_reason`]: deleted ? reason : null,
@@ -561,7 +806,13 @@ const updateUserSoftDelete = (targetRole) => async (req, res) => {
       deleted: false,
       is_deleted: false,
       updated_at: updatedAt,
-    });
+    };
+
+    await updateDoc(profileRef, patch);
+
+    const tokensRevoked = deleted
+      ? await revokeTokensIfAllRolesRestricted(id, { ...previous, ...patch })
+      : false;
 
     const contentSync = targetRole === 'healer'
       ? await syncHealerContentStatus(db, id, {
@@ -580,6 +831,7 @@ const updateUserSoftDelete = (targetRole) => async (req, res) => {
         status: deleted ? 'Deleted' : (wasRoleSuspended ? 'Suspended' : 'Active'),
         deleted,
         reason: deleted ? reason : null,
+        tokensRevoked,
         updatedAt,
         ...contentSync,
       },
@@ -615,44 +867,141 @@ const permanentDeleteUser = (targetRole) => async (req, res) => {
     const remainingRoles = existingRoles.filter((r) => r !== targetRole);
     const deletedAt = new Date().toISOString();
 
-    let deletedListings = 0;
-    let deletedRetreats = 0;
+    // Block permanent deletion if active/unfinished bookings exist for this role
+    const { activeBookingCount } = await countActiveBookingsForUserRole(db, id, targetRole);
 
-    // Delete listings & retreats when deleting a healer role, or when deleting the entire account
+    if (activeBookingCount > 0) {
+      return res.status(409).json({
+        success: false,
+        error: `Cannot permanently delete ${targetRole} while ${activeBookingCount} active or unfinished booking(s) exist.`,
+        activeBookingCount,
+      });
+    }
+
+    // Resolve user's name & email BEFORE removing the role/profile so historical records retain them
+    const authNameMap = await getAuthDisplayNamesByUids([id]);
+    const authDisplayName = authNameMap.get(id) || null;
+    const preservedName =
+      (targetRole === 'seeker'
+        ? seekerNameFromProfile(profileData, authDisplayName, '')
+        : fullNameFromProfile(profileData, '')) ||
+      seekerNameFromProfile(profileData, authDisplayName, '');
+    const preservedEmail = profileData.email || profileData.contact_email || '';
+
+    let archivedListings = 0;
+    let archivedRetreats = 0;
+
+    // Keep historical listings & retreats hidden and deactivated (with owner name/email snapshot)
+    // instead of hard-deleting them when deleting a healer role or the entire account
     if (targetRole === 'healer' || remainingRoles.length === 0) {
-      const [listingsSnap, retreatsSnap] = await Promise.all([
-        getDocs(query(collection(db, LISTINGS_COLLECTION), where('healerId', '==', id))),
-        getDocs(query(collection(db, RETREAT_LISTINGS_COLLECTION), where('healerId', '==', id))),
+      const [listingDocs, retreatDocs] = await Promise.all([
+        queryDocsByHealerOwnership(db, LISTINGS_COLLECTION, id),
+        queryDocsByHealerOwnership(db, RETREAT_LISTINGS_COLLECTION, id),
       ]);
+
+      const buildArchivePatch = (itemData = {}) => {
+        const currentStatusStr = String(itemData.status || '').toLowerCase().trim();
+        const prevStatus =
+          itemData.previous_status ||
+          (currentStatusStr && currentStatusStr !== 'deleted' ? itemData.status : 'inactive');
+        const patch = {
+          previous_status: prevStatus,
+          status: 'deleted',
+          is_deleted: true,
+          disabled_by_account_status: true,
+          disabled_reason: 'healer_permanently_deleted',
+          owner_permanently_deleted: true,
+          deleted_at: itemData.deleted_at || deletedAt,
+          deleted_reason: itemData.deleted_reason || 'Healer account permanently deleted',
+          updated_at: deletedAt,
+          updatedAt: deletedAt,
+        };
+        if (preservedName) {
+          if (!itemData.healerName) patch.healerName = preservedName;
+          if (!itemData.hostName) patch.hostName = preservedName;
+        }
+        if (preservedEmail) {
+          if (!itemData.healerEmail) patch.healerEmail = preservedEmail;
+          if (!itemData.hostEmail) patch.hostEmail = preservedEmail;
+        }
+        return patch;
+      };
 
       await Promise.all([
-        ...listingsSnap.docs.map((itemDoc) => deleteDoc(itemDoc.ref)),
-        ...retreatsSnap.docs.map((itemDoc) => deleteDoc(itemDoc.ref)),
+        ...listingDocs.map((itemDoc) => updateDoc(itemDoc.ref, buildArchivePatch(itemDoc.data() || {}))),
+        ...retreatDocs.map((itemDoc) => updateDoc(itemDoc.ref, buildArchivePatch(itemDoc.data() || {}))),
       ]);
 
-      deletedListings = listingsSnap.size;
-      deletedRetreats = retreatsSnap.size;
+      archivedListings = listingDocs.length;
+      archivedRetreats = retreatDocs.length;
+    }
+
+    const deletedListings = archivedListings;
+    const deletedRetreats = archivedRetreats;
+
+    // Preserve the user's name on any disputes and bookings before removing the role/profile so historical records retain it
+    if (preservedName) {
+      try {
+        const recordQueries = [];
+        if (targetRole === 'seeker' || remainingRoles.length === 0) {
+          recordQueries.push(
+            getDocs(query(collection(db, 'disputes'), where('seekerId', '==', id))).then((snap) => ({ field: 'seekerName', snap })),
+            getDocs(query(collection(db, BOOKINGS_COLLECTION), where('seekerId', '==', id))).then((snap) => ({ field: 'seekerName', snap })),
+            getDocs(query(collection(db, RETREAT_BOOKINGS_COLLECTION), where('seekerId', '==', id))).then((snap) => ({ field: 'seekerName', snap }))
+          );
+        }
+        if (targetRole === 'healer' || remainingRoles.length === 0) {
+          recordQueries.push(
+            getDocs(query(collection(db, 'disputes'), where('healerId', '==', id))).then((snap) => ({ field: 'healerName', snap })),
+            getDocs(query(collection(db, BOOKINGS_COLLECTION), where('healerId', '==', id))).then((snap) => ({ field: 'healerName', snap })),
+            getDocs(query(collection(db, RETREAT_BOOKINGS_COLLECTION), where('healerId', '==', id))).then((snap) => ({ field: 'healerName', snap })),
+            getDocs(query(collection(db, RETREAT_BOOKINGS_COLLECTION), where('hostId', '==', id))).then((snap) => ({ field: 'hostName', snap }))
+          );
+        }
+        const results = await Promise.all(recordQueries);
+        const namePatches = [];
+        for (const { field, snap } of results) {
+          snap.forEach((d) => {
+            if (!d.data()?.[field]) {
+              namePatches.push(updateDoc(d.ref, { [field]: preservedName }));
+            }
+          });
+        }
+        if (namePatches.length > 0) {
+          await Promise.all(namePatches);
+        }
+      } catch (preserveErr) {
+        console.warn('⚠️ Failed to snapshot user name on historical records before deletion:', preserveErr?.message || preserveErr);
+      }
     }
 
     // If another role remains (dual-role user), remove only targetRole and preserve the account for the remaining role
     if (remainingRoles.length > 0) {
       const nextPrimaryRole = remainingRoles[0];
-      await updateDoc(profileRef, {
+      const dualRolePatch = {
         roles: remainingRoles,
         role: nextPrimaryRole,
         type: nextPrimaryRole,
-        [`${targetRole}_status`]: null,
+        [`${targetRole}_status`]: 'permanently_deleted',
+        [`${targetRole}_permanently_deleted`]: true,
         [`${targetRole}_suspended`]: false,
         [`${targetRole}_suspension_reason`]: null,
         [`${targetRole}_suspended_at`]: null,
         [`${targetRole}_unsuspended_at`]: null,
-        [`${targetRole}_deleted`]: false,
+        [`${targetRole}_deleted`]: true,
         [`${targetRole}_deletion_reason`]: null,
-        [`${targetRole}_deleted_at`]: null,
+        [`${targetRole}_deleted_at`]: deletedAt,
         [`${targetRole}_restored_at`]: null,
         [`${targetRole}_joined_at`]: null,
         updated_at: deletedAt,
-      });
+      };
+      if (targetRole === 'healer') {
+        dualRolePatch.healer_verification_status = null;
+        dualRolePatch.healer_verified_at = null;
+        dualRolePatch.healer_verification_submitted_at = null;
+        dualRolePatch.healer_verification_reason = null;
+      }
+      await updateDoc(profileRef, dualRolePatch);
 
       return res.json({
         success: true,
@@ -669,36 +1018,7 @@ const permanentDeleteUser = (targetRole) => async (req, res) => {
       });
     }
 
-    // Preserve the user's name on any disputes before removing their profile so historical records retain it
-    const preservedName = fullNameFromProfile(profileData, '');
-    if (preservedName) {
-      try {
-        const [seekerDisputesSnap, healerDisputesSnap] = await Promise.all([
-          getDocs(query(collection(db, 'disputes'), where('seekerId', '==', id))),
-          getDocs(query(collection(db, 'disputes'), where('healerId', '==', id))),
-        ]);
-        const namePatches = [];
-        seekerDisputesSnap.forEach((d) => {
-          if (!d.data()?.seekerName) {
-            namePatches.push(updateDoc(d.ref, { seekerName: preservedName }));
-          }
-        });
-        healerDisputesSnap.forEach((d) => {
-          if (!d.data()?.healerName) {
-            namePatches.push(updateDoc(d.ref, { healerName: preservedName }));
-          }
-        });
-        if (namePatches.length > 0) {
-          await Promise.all(namePatches);
-        }
-      } catch (preserveErr) {
-        console.warn('⚠️ Failed to snapshot user name on disputes before deletion:', preserveErr?.message || preserveErr);
-      }
-    }
-
-    // No other roles remain: permanently delete the Firestore profile document and Firebase Auth user
-    await deleteDoc(profileRef);
-
+    // Delete Firebase Auth user BEFORE removing Firestore profile so failed Auth deletion never leaves an orphaned Auth account
     let authDeleted = false;
     try {
       const { initAdmin } = require('../config/firebaseAdmin');
@@ -709,9 +1029,17 @@ const permanentDeleteUser = (targetRole) => async (req, res) => {
       if (authErr?.code === 'auth/user-not-found') {
         authDeleted = true;
       } else {
-        console.warn('⚠️ Firebase Auth user deletion skipped or failed:', authErr?.message || authErr);
+        console.error('❌ Firebase Auth user deletion failed; aborting profile deletion to avoid orphaned Auth user:', authErr?.message || authErr);
+        return res.status(500).json({
+          success: false,
+          error: `Failed to delete authentication account: ${authErr?.message || 'Auth deletion error'}`,
+          authDeleted: false,
+        });
       }
     }
+
+    // No other roles remain and Auth is deleted: permanently delete the Firestore profile document
+    await deleteDoc(profileRef);
 
     return res.json({
       success: true,
@@ -941,6 +1269,9 @@ const submitHealerVerification = async (req, res) => {
     if (!id) {
       return res.status(400).json({ success: false, error: 'Healer ID is required' });
     }
+    if (req.authUser && req.authUser.uid !== id && req.authUser.claims?.admin !== true) {
+      return res.status(403).json({ success: false, error: 'You can only submit verification for your own healer profile.' });
+    }
 
     const profileRef = doc(db, PROFILES_COLLECTION, id);
     const profileSnap = await getDoc(profileRef);
@@ -969,13 +1300,8 @@ const submitHealerVerification = async (req, res) => {
 
     await updateDoc(profileRef, {
       healer_verification_status: 'pending_review',
-      verification_status: 'pending_review',
-      is_verified: false,
-      verified: false,
       healer_verification_submitted_at: nowIso,
-      verification_submitted_at: nowIso,
       healer_verification_reason: null,
-      verification_reason: null,
       updated_at: nowIso,
     });
 
@@ -1028,17 +1354,12 @@ const updateUserVerification = (targetRole) => async (req, res) => {
     const cleanReason = typeof reason === 'string' && reason.trim() ? reason.trim() : null;
 
     if (targetRole === 'healer') {
-      // Decoupled from email verification: never modify email_verified or Firebase Auth emailVerified
+      // Role-scoped healer verification: never mutate shared seeker/email verification fields
       await updateDoc(profileRef, {
         healer_verification_status: nextStatus,
-        verification_status: nextStatus,
-        is_verified: isVerified,
-        verified: isVerified,
         healer_verified_at: isVerified ? updatedAt : null,
-        verified_at: isVerified ? updatedAt : null,
-        unverified_at: isVerified ? null : updatedAt,
+        healer_unverified_at: isVerified ? null : updatedAt,
         healer_verification_reason: cleanReason,
-        verification_reason: cleanReason,
         updated_at: updatedAt,
       });
 
@@ -1076,17 +1397,21 @@ const updateUserVerification = (targetRole) => async (req, res) => {
       });
     }
 
-    // Seeker verification remains email verification
-    await updateDoc(profileRef, {
-      is_verified: isVerified,
-      verified: isVerified,
-      verification_status: nextStatus,
+    // Seeker verification remains email verification (role-scoped so healer_verification_status is never overwritten)
+    const seekerVerificationPatch = {
+      seeker_verified: isVerified,
+      seeker_verification_status: nextStatus,
       email_verified: isVerified,
-      verified_at: isVerified ? updatedAt : null,
-      unverified_at: isVerified ? null : updatedAt,
-      verification_reason: cleanReason,
+      seeker_verified_at: isVerified ? updatedAt : null,
+      seeker_unverified_at: isVerified ? null : updatedAt,
+      seeker_verification_reason: cleanReason,
       updated_at: updatedAt,
-    });
+    };
+    // Preserve healer verification status if this dual-role profile hasn't migrated healer_verification_status yet
+    if (getProfileRoles(profile).includes('healer') && !profile.healer_verification_status) {
+      seekerVerificationPatch.healer_verification_status = getHealerVerificationStatus(profile);
+    }
+    await updateDoc(profileRef, seekerVerificationPatch);
 
     // Best-effort sync with Firebase Auth emailVerified flag for seekers
     let authSynced = false;

@@ -45,6 +45,15 @@ const inferBookingType = (data = {}) => {
 const summarizeBookingStatus = (status) => {
   if (typeof status === 'string') return status;
   if (status && typeof status === 'object') {
+    if (status.refunded === true || String(status.state || '').toLowerCase() === 'refunded') return 'refunded';
+    if (
+      status['booking-cancelled'] === true ||
+      status['cancelled-by-healer'] === true ||
+      status['cancelled-by-seeker'] === true ||
+      String(status.state || '').toLowerCase() === 'cancelled'
+    ) {
+      return 'cancelled';
+    }
     if (status['booking-marked-as-complete-by-healer'] || status['booking-marked-as-complete-by-seeker']) return 'completed';
     if (status['booking-confirmed-by-healer']) return 'confirmed';
     if (status['invite-email-to-healer'] || status['invite-email-to-seeker']) return 'pending_confirmation';
@@ -253,6 +262,8 @@ const updateAdminBookingFlags = async (req, res) => {
           'invite-email-to-seeker': true,
           'invite-email-to-healer': true,
           'booking-confirmed-by-healer': false,
+          'booking-marked-as-complete-by-healer': false,
+          'booking-marked-as-complete-by-seeker': false,
         };
         break;
       case 'confirmed':
@@ -261,6 +272,8 @@ const updateAdminBookingFlags = async (req, res) => {
           'invite-email-to-seeker': true,
           'invite-email-to-healer': true,
           'booking-confirmed-by-healer': true,
+          'booking-marked-as-complete-by-healer': false,
+          'booking-marked-as-complete-by-seeker': false,
         };
         break;
       case 'completed':

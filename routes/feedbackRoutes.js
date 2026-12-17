@@ -1,4 +1,5 @@
 const express = require('express');
+const { requireAdmin } = require('../middleware/requireAdmin');
 const {
   submitFeedback,
   listFeedback,
@@ -11,10 +12,10 @@ const {
 const router = express.Router();
 
 router.post('/', submitFeedback);
-router.get('/summary', getFeedbackSummary);
-router.get('/', listFeedback);
-router.patch('/:id', updateFeedback);
-router.delete('/:id', deleteFeedback);
-router.post('/send-prompt', sendFeedbackPromptEmail);
+router.get('/summary', requireAdmin, getFeedbackSummary);
+router.get('/', requireAdmin, listFeedback);
+router.patch('/:id', requireAdmin, updateFeedback);
+router.delete('/:id', requireAdmin, deleteFeedback);
+router.post('/send-prompt', requireAdmin, sendFeedbackPromptEmail);
 
 module.exports = router;

@@ -34,11 +34,43 @@ const getRevenueStats = async (req, res) => {
     let endDate = new Date();
     if (timeRange === 'custom' && customEnd) {
       endDate = new Date(customEnd);
-      endDate.setHours(23, 59, 59, 999);
+      endDate.setUTCHours(23, 59, 59, 999);
     }
 
     const startIso = startDate.toISOString();
     const endIso = endDate.toISOString();
+
+    const isBookingValidForRevenue = (data = {}) => {
+      const rawStatus = data.status;
+      const statusStr = typeof rawStatus === 'string' ? rawStatus.toLowerCase() : String(rawStatus?.state || '').toLowerCase();
+      const paymentStatusStr = String(data.paymentStatus || data.payment_status || '').toLowerCase();
+      if (['failed', 'cancelled', 'canceled', 'refunded', 'declined'].includes(statusStr)) return false;
+      if (['failed', 'cancelled', 'canceled', 'refunded'].includes(paymentStatusStr)) return false;
+      if (
+        rawStatus &&
+        typeof rawStatus === 'object' &&
+        (rawStatus['booking-cancelled'] === true ||
+          rawStatus['cancelled-by-healer'] === true ||
+          rawStatus['cancelled-by-seeker'] === true ||
+          rawStatus.refunded === true)
+      ) {
+        return false;
+      }
+      return paymentStatusStr === 'succeeded' || (statusStr && !['failed', 'cancelled', 'canceled'].includes(statusStr));
+    };
+
+    const calcDollarBreakdown = (amountDollars) => {
+      const cents = Math.round(Number(amountDollars || 0) * 100);
+      const b = calculateCommissionBreakdown(cents);
+      return {
+        totalAmount: b.totalAmount / 100,
+        healerCommission: b.healerCommission / 100,
+        seekerFee: b.seekerFee / 100,
+        processingFee: b.processingFee / 100,
+        healerPayout: b.healerPayout / 100,
+        platformRevenue: b.platformRevenue / 100,
+      };
+    };
 
     let totalGrossBookingVolume = 0;
     let totalPlatformRevenue = 0;
@@ -55,10 +87,9 @@ const getRevenueStats = async (req, res) => {
       const createdAt = data.createdAt || data.created_at;
       
       if (createdAt && createdAt >= startIso && createdAt <= endIso) {
-        // Assume non-failed bookings
-        if (data.paymentStatus === 'succeeded' || (typeof data.status === 'string' && data.status !== 'failed' && data.status !== 'cancelled')) {
+        if (isBookingValidForRevenue(data)) {
           const amount = Number(data.amount || 0);
-          const breakdown = calculateCommissionBreakdown(amount);
+          const breakdown = calcDollarBreakdown(amount);
 
           totalGrossBookingVolume += breakdown.totalAmount;
           totalPlatformRevenue += breakdown.platformRevenue;
@@ -157,27 +188,54 @@ const getCommissionReport = async (req, res) => {
 
     const bookingsSnap = await getDocs(query(collection(db, 'bookings'), orderBy('createdAt', 'desc')));
     
-    const records = bookingsSnap.docs.map(doc => {
-      const data = doc.data();
-      const amount = Number(data.amount || 0);
-      const breakdown = calculateCommissionBreakdown(amount);
+    const records = bookingsSnap.docs
+      .filter((doc) => {
+        const d = doc.data() || {};
+        const rawStatus = d.status;
+        const statusStr = typeof rawStatus === 'string' ? rawStatus.toLowerCase() : String(rawStatus?.state || '').toLowerCase();
+        const paymentStatusStr = String(d.paymentStatus || d.payment_status || '').toLowerCase();
+        if (['failed', 'cancelled', 'canceled', 'refunded', 'declined'].includes(statusStr)) return false;
+        if (['failed', 'cancelled', 'canceled', 'refunded'].includes(paymentStatusStr)) return false;
+        if (
+          rawStatus &&
+          typeof rawStatus === 'object' &&
+          (rawStatus['booking-cancelled'] === true ||
+            rawStatus['cancelled-by-healer'] === true ||
+            rawStatus['cancelled-by-seeker'] === true ||
+            rawStatus.refunded === true)
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .map(doc => {
+        const data = doc.data();
+        const amount = Number(data.amount || 0);
+        const centsBreakdown = calculateCommissionBreakdown(Math.round(amount * 100));
+        const breakdown = {
+          healerCommission: centsBreakdown.healerCommission / 100,
+          seekerFee: centsBreakdown.seekerFee / 100,
+          processingFee: centsBreakdown.processingFee / 100,
+          healerPayout: centsBreakdown.healerPayout / 100,
+          platformRevenue: centsBreakdown.platformRevenue / 100,
+        };
 
-      return {
-        id: doc.id,
-        bookingId: doc.id.substring(0, 8).toUpperCase(),
-        date: data.createdAt ? data.createdAt.split('T')[0] : 'N/A',
-        healerName: data.healerName || 'Unknown',
-        seekerName: data.seekerName || 'Unknown',
-        baseAmount: amount,
-        healerCommission: breakdown.healerCommission,
-        seekerFee: breakdown.seekerFee,
-        processingFee: breakdown.processingFee,
-        healerPayout: breakdown.healerPayout,
-        platformNet: breakdown.platformRevenue - breakdown.processingFee,
-        stripePiId: data.paymentIntentId || 'N/A',
-        status: data.paymentStatus === 'succeeded' ? 'Processed' : 'Pending'
-      };
-    });
+        return {
+          id: doc.id,
+          bookingId: doc.id.substring(0, 8).toUpperCase(),
+          date: data.createdAt ? data.createdAt.split('T')[0] : 'N/A',
+          healerName: data.healerName || 'Unknown',
+          seekerName: data.seekerName || 'Unknown',
+          baseAmount: amount,
+          healerCommission: breakdown.healerCommission,
+          seekerFee: breakdown.seekerFee,
+          processingFee: breakdown.processingFee,
+          healerPayout: breakdown.healerPayout,
+          platformNet: Math.round((breakdown.platformRevenue - breakdown.processingFee) * 100) / 100,
+          stripePiId: data.paymentIntentId || 'N/A',
+          status: data.paymentStatus === 'succeeded' ? 'Processed' : 'Pending'
+        };
+      });
 
     return res.json({
       success: true,

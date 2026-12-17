@@ -92,7 +92,7 @@ const deriveAudienceLabel = (segments = [], audienceFilter = {}, customRecipient
   return 'All Users';
 };
 
-const RESTRICTED_ACCOUNT_STATUSES = new Set(['deleted', 'suspended', 'blocked', 'inactive']);
+const RESTRICTED_ACCOUNT_STATUSES = new Set(['deleted', 'permanently_deleted', 'suspended', 'blocked', 'inactive']);
 
 const isLegacyProfileRestricted = (p = {}) => {
   const acctStatus = String(p.status || p.account_status || '').toLowerCase().trim();
@@ -101,7 +101,9 @@ const isLegacyProfileRestricted = (p = {}) => {
     p.is_deleted === true ||
     p.deleted === true ||
     p.is_suspended === true ||
-    p.suspended === true
+    p.suspended === true ||
+    p.disabled === true ||
+    p.is_disabled === true
   );
 };
 
@@ -110,6 +112,7 @@ const isRoleRestricted = (p = {}, roleKey) => {
   return (
     RESTRICTED_ACCOUNT_STATUSES.has(roleStatus) ||
     p[`${roleKey}_deleted`] === true ||
+    p[`${roleKey}_permanently_deleted`] === true ||
     p[`${roleKey}_suspended`] === true
   );
 };
@@ -204,20 +207,51 @@ const resolveAudienceRecipients = async (db, filters = {}) => {
 
   const recipientMap = new Map();
 
-  // 1. Add custom recipients (selected users or CSV emails) if provided
-  if (Array.isArray(customRecipients)) {
+  // 1. Add custom recipients (selected users or CSV emails), excluding soft-deleted/permanently-deleted/suspended/unsubscribed profiles
+  if (Array.isArray(customRecipients) && customRecipients.length > 0) {
+    const profilesSnapForCustom = await getDocs(collection(db, PROFILES_COLLECTION));
+    const profilesById = new Map();
+    const restrictedByEmail = new Set();
+    profilesSnapForCustom.docs.forEach((d) => {
+      const p = d.data() || {};
+      const roleState = getActiveCampaignRoles(p);
+      profilesById.set(d.id, { profile: p, roleState });
+      if (!roleState.isEligible) {
+        for (const candidate of [p.email, p.contact_email, p.user_email, p.userEmail]) {
+          const pEmail = normalizeEmail(candidate);
+          if (pEmail) restrictedByEmail.add(pEmail);
+        }
+      }
+    });
+
     customRecipients.forEach((rawItem) => {
       const rawEmail = typeof rawItem === 'string' ? rawItem : rawItem?.email;
+      const rawId = typeof rawItem === 'object' && rawItem?.id ? String(rawItem.id) : null;
+      const rawRole = typeof rawItem === 'object' && rawItem?.role ? String(rawItem.role).toLowerCase().trim() : '';
       const email = normalizeEmail(rawEmail);
-      if (email && email.includes('@') && !unsubscribedSet.has(email)) {
-        const providedName = typeof rawItem === 'object' && rawItem?.name ? String(rawItem.name).trim() : '';
-        const name = providedName || email.split('@')[0];
-        recipientMap.set(email, {
-          email,
-          name,
-          firstName: name.split(' ')[0] || 'there',
-        });
+      if (!email || !email.includes('@') || unsubscribedSet.has(email) || restrictedByEmail.has(email)) {
+        return;
       }
+
+      // If recipient references a platform profile ID, verify profile still exists and requested role is active
+      if (rawId) {
+        const entry = profilesById.get(rawId);
+        if (!entry || !entry.roleState.isEligible) {
+          return;
+        }
+        if (rawRole === 'healer' && !entry.roleState.activeHealer) return;
+        if (rawRole === 'seeker' && !entry.roleState.activeSeeker) return;
+      }
+
+      const providedName = typeof rawItem === 'object' && rawItem?.name ? String(rawItem.name).trim() : '';
+      const name = providedName || email.split('@')[0];
+      const parts = name.split(' ');
+      recipientMap.set(email, {
+        email,
+        name,
+        firstName: parts[0] || 'there',
+        lastName: parts.slice(1).join(' ') || '',
+      });
     });
   }
 
@@ -353,21 +387,35 @@ const resolveAudienceRecipients = async (db, filters = {}) => {
   return Array.from(recipientMap.values());
 };
 
-const personalizeText = (text, recipient) => {
+const escapeHtmlAttr = (str) =>
+  String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+const personalizeText = (text, recipient, extra = {}) => {
   let out = String(text || '');
-  out = out.replace(/\{\{\s*first_name\s*\}\}/gi, recipient.firstName || 'there');
-  out = out.replace(/\{\{\s*name\s*\}\}/gi, recipient.name || 'there');
-  out = out.replace(/\{\{\s*email\s*\}\}/gi, recipient.email || '');
+  const platformUrl = (process.env.SEEKER_APP_URL || 'https://app.ultrahealers.com').replace(/\/+$/, '');
+  const esc = extra.escapeForHtml ? escapeHtmlAttr : (v) => String(v || '');
+  out = out.replace(/\{\{\s*first_name\s*\}\}/gi, esc(recipient.firstName || 'there'));
+  out = out.replace(/\{\{\s*last_name\s*\}\}/gi, esc(recipient.lastName || ''));
+  out = out.replace(/\{\{\s*name\s*\}\}/gi, esc(recipient.name || 'there'));
+  out = out.replace(/\{\{\s*email\s*\}\}/gi, esc(recipient.email || ''));
+  out = out.replace(/\{\{\s*subscription_type\s*\}\}/gi, esc(recipient.subscriptionType || 'Free'));
+  out = out.replace(/\{\{\s*total_bookings\s*\}\}/gi, esc(String(recipient.totalBookings ?? 0)));
+  out = out.replace(/\{\{\s*platform_url\s*\}\}/gi, esc(platformUrl));
+  if (extra.unsubscribeUrl) {
+    out = out.replace(/\{\{\s*unsubscribe_url\s*\}\}/gi, esc(extra.unsubscribeUrl));
+  }
   return out;
 };
 
 const personalizeHtml = (html, recipient, unsubscribeUrl, trackingPixelUrl, previewText = '') => {
-  const body = personalizeText(html, recipient);
+  const body = personalizeText(html, recipient, { escapeForHtml: true, unsubscribeUrl });
   const resolvedPreview = personalizeText(previewText, recipient).trim();
-  const escapedPreview = resolvedPreview
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+  const escapedPreview = escapeHtmlAttr(resolvedPreview);
 
   const preheader = escapedPreview
     ? `<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;mso-hide:all;">${escapedPreview}${'&nbsp;&zwnj;'.repeat(40)}</div>`
@@ -727,46 +775,63 @@ const searchCampaignUsers = async (req, res) => {
   }
 };
 
+const dispatchingCampaignIds = new Set();
+
 const dispatchCampaign = async (db, campaignId, reqBaseUrl = '') => {
-  const ref = doc(db, CAMPAIGNS_COLLECTION, campaignId);
-  const snap = await getDoc(ref);
-  if (!snap.exists()) {
-    throw new Error('Campaign not found');
+  if (dispatchingCampaignIds.has(campaignId)) {
+    throw new Error('Campaign is already being dispatched');
   }
+  dispatchingCampaignIds.add(campaignId);
+  try {
+    const ref = doc(db, CAMPAIGNS_COLLECTION, campaignId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      throw new Error('Campaign not found');
+    }
 
-  const campaign = snap.data() || {};
-  const transporter = getEmailTransporter();
-  if (!transporter) {
-    throw new Error('Email transporter is not configured on the server (check EMAIL_USER and EMAIL_PASS)');
-  }
+    const campaign = snap.data() || {};
+    if (campaign.status === 'sending' || campaign.status === 'sent') {
+      throw new Error(`Campaign cannot be dispatched while status is "${campaign.status}"`);
+    }
 
-  const recipients = await resolveAudienceRecipients(db, {
-    ...(campaign.audienceFilter || {}),
-    customRecipients: campaign.customRecipients || [],
-  });
+    const transporter = getEmailTransporter();
+    if (!transporter) {
+      throw new Error('Email transporter is not configured on the server (check EMAIL_USER and EMAIL_PASS)');
+    }
 
-  if (recipients.length === 0) {
-    throw new Error('No eligible recipients matched the selected audience');
-  }
+    const startedAt = new Date().toISOString();
+    // Claim campaign immediately before resolving audience to prevent concurrent duplicate sends
+    await updateDoc(ref, {
+      status: 'sending',
+      updatedAt: startedAt,
+    });
 
-  const startedAt = new Date().toISOString();
-  const existingLog = Array.isArray(campaign.activityLog) ? campaign.activityLog : [];
+    const recipients = await resolveAudienceRecipients(db, {
+      ...(campaign.audienceFilter || {}),
+      customRecipients: campaign.customRecipients || [],
+    });
 
-  await updateDoc(ref, {
-    status: 'sending',
-    recipientCount: recipients.length,
-    updatedAt: startedAt,
-  });
+    if (recipients.length === 0) {
+      await updateDoc(ref, { status: campaign.status || 'draft', updatedAt: new Date().toISOString() });
+      throw new Error('No eligible recipients matched the selected audience');
+    }
 
-  const adminAppUrl = (process.env.ADMIN_CONSOLE_URL || process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/$/, '');
-  const apiBaseUrl = (process.env.BACKEND_PUBLIC_URL || reqBaseUrl || '').replace(/\/$/, '');
+    const existingLog = Array.isArray(campaign.activityLog) ? campaign.activityLog : [];
 
-  // Strict sender alignment per LESSON-002
-  const senderDisplayName = campaign.fromName || 'UltraHealers Team';
-  const fromAddress = process.env.EMAIL_USER
-    ? `"${senderDisplayName}" <${process.env.EMAIL_USER}>`
-    : (process.env.EMAIL_FROM || campaign.fromEmail);
-  const replyTo = campaign.fromEmail || process.env.EMAIL_USER || undefined;
+    await updateDoc(ref, {
+      recipientCount: recipients.length,
+      updatedAt: new Date().toISOString(),
+    });
+
+    const adminAppUrl = (process.env.ADMIN_CONSOLE_URL || process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/$/, '');
+    const apiBaseUrl = (process.env.BACKEND_PUBLIC_URL || reqBaseUrl || '').replace(/\/$/, '');
+
+    // Strict sender alignment per LESSON-002 (sanitize header injection chars)
+    const senderDisplayName = String(campaign.fromName || 'UltraHealers Team').replace(/["\r\n]/g, '').trim() || 'UltraHealers Team';
+    const fromAddress = process.env.EMAIL_USER
+      ? `"${senderDisplayName}" <${process.env.EMAIL_USER}>`
+      : (process.env.EMAIL_FROM || campaign.fromEmail);
+    const replyTo = campaign.fromEmail || process.env.EMAIL_USER || undefined;
 
   let sent = 0;
   let bounced = 0;
@@ -794,6 +859,9 @@ const dispatchCampaign = async (db, campaignId, reqBaseUrl = '') => {
             sourceCampaign: campaign.title || 'Campaign',
           });
           const unsubscribeUrl = `${adminAppUrl}/unsubscribe?token=${encodeURIComponent(token)}`;
+          const oneClickUnsubUrl = apiBaseUrl
+            ? `${apiBaseUrl}/api/campaigns/unsubscribe?token=${encodeURIComponent(token)}`
+            : unsubscribeUrl;
           const trackingPixelUrl = apiBaseUrl
             ? `${apiBaseUrl}/api/campaigns/track/open/${campaignId}?email=${encodeURIComponent(recipient.email)}`
             : '';
@@ -805,19 +873,34 @@ const dispatchCampaign = async (db, campaignId, reqBaseUrl = '') => {
             trackingPixelUrl,
             campaign.previewText || ''
           );
+          const plainText = html
+            .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+            .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/&nbsp;/gi, ' ')
+            .replace(/&amp;/gi, '&')
+            .replace(/\s+/g, ' ')
+            .trim();
+          // LESSON-002: strip subject emojis & header line breaks
           const resolvedSubject = personalizeText(
             campaign.subject || campaign.title || 'Update from UltraHealers',
             recipient
-          );
+          )
+            .replace(/[\r\n]+/g, ' ')
+            .replace(/\p{Extended_Pictographic}/gu, '')
+            .replace(/\s+/g, ' ')
+            .trim() || 'Update from UltraHealers';
 
           await transporter.sendMail({
             from: fromAddress,
             replyTo,
             to: recipient.email,
             subject: resolvedSubject,
+            text: `${plainText}\n\nUnsubscribe: ${unsubscribeUrl}`,
             html,
             headers: {
-              'List-Unsubscribe': `<${unsubscribeUrl}>`,
+              'List-Unsubscribe': `<${oneClickUnsubUrl}>`,
+              'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
             },
           });
           sent += 1;
@@ -856,7 +939,10 @@ const dispatchCampaign = async (db, campaignId, reqBaseUrl = '') => {
     activityLog: [...newLogs, ...existingLog].slice(0, 100),
   });
 
-  return { status: finalStatus, sent, bounced, total: recipients.length };
+    return { status: finalStatus, sent, bounced, total: recipients.length };
+  } finally {
+    dispatchingCampaignIds.delete(campaignId);
+  }
 };
 
 const sendCampaignNow = async (req, res) => {
@@ -1197,7 +1283,7 @@ const processUnsubscribe = async (req, res) => {
     const db = getDatabase();
     if (!db) return res.status(500).json({ success: false, error: 'Database not initialized' });
 
-    const { token } = req.body || {};
+    const token = req.body?.token || req.query?.token;
     const payload = verifyUnsubscribeToken(token);
     if (!payload || !payload.email) {
       return res.status(400).json({ success: false, error: 'Invalid or expired unsubscribe link' });
@@ -1206,17 +1292,22 @@ const processUnsubscribe = async (req, res) => {
     const email = normalizeEmail(payload.email);
     const now = new Date().toISOString();
     const docId = Buffer.from(email).toString('base64url');
+    const unsubRef = doc(db, UNSUBSCRIBES_COLLECTION, docId);
+    const existingUnsubSnap = await getDoc(unsubRef);
+    const alreadyUnsubscribed = existingUnsubSnap.exists();
 
-    await setDoc(doc(db, UNSUBSCRIBES_COLLECTION, docId), {
-      email,
-      name: payload.name || email.split('@')[0],
-      sourceCampaign: payload.sourceCampaign || 'Email Campaign',
-      campaignId: payload.campaignId || null,
-      date: now,
-      unsubscribedAt: now,
-    });
+    if (!alreadyUnsubscribed) {
+      await setDoc(unsubRef, {
+        email,
+        name: payload.name || email.split('@')[0],
+        sourceCampaign: payload.sourceCampaign || 'Email Campaign',
+        campaignId: payload.campaignId || null,
+        date: now,
+        unsubscribedAt: now,
+      });
+    }
 
-    if (payload.campaignId) {
+    if (payload.campaignId && !alreadyUnsubscribed) {
       try {
         const campaignRef = doc(db, CAMPAIGNS_COLLECTION, payload.campaignId);
         const campaignSnap = await getDoc(campaignRef);
@@ -1358,12 +1449,15 @@ const uploadCampaignImage = async (req, res) => {
 
 // --- Scheduled Campaign Dispatcher ---
 let campaignSchedulerStarted = false;
+let campaignSchedulerRunning = false;
 
 const initializeCampaignScheduler = () => {
   if (campaignSchedulerStarted) return;
   campaignSchedulerStarted = true;
 
   cron.schedule('* * * * *', async () => {
+    if (campaignSchedulerRunning) return;
+    campaignSchedulerRunning = true;
     try {
       const db = getDatabase();
       if (!db) return;
@@ -1373,11 +1467,12 @@ const initializeCampaignScheduler = () => {
       );
       if (scheduledSnap.empty) return;
 
-      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
       for (const docSnap of scheduledSnap.docs) {
         const data = docSnap.data() || {};
         const scheduledAt = toIsoOrNull(data.scheduledAt);
-        if (scheduledAt && scheduledAt <= nowIso) {
+        const scheduledMs = scheduledAt ? new Date(scheduledAt).getTime() : NaN;
+        if (Number.isFinite(scheduledMs) && scheduledMs <= nowMs) {
           console.log(`⏰ Dispatching scheduled campaign: ${docSnap.id} (${data.title})`);
           try {
             await dispatchCampaign(db, docSnap.id);
@@ -1385,6 +1480,7 @@ const initializeCampaignScheduler = () => {
             console.error(`❌ Failed to dispatch scheduled campaign ${docSnap.id}:`, err.message);
             await updateDoc(doc(db, CAMPAIGNS_COLLECTION, docSnap.id), {
               status: 'failed',
+              lastError: err.message || 'Dispatch failed',
               updatedAt: new Date().toISOString(),
             });
           }
@@ -1392,6 +1488,8 @@ const initializeCampaignScheduler = () => {
       }
     } catch (error) {
       console.error('❌ Campaign scheduler error:', error.message);
+    } finally {
+      campaignSchedulerRunning = false;
     }
   });
 

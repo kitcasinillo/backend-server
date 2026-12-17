@@ -167,6 +167,29 @@ const searchHealers = async (req, res) => {
   }
 };
 
+const isHealerDeleted = (d = {}) => {
+  const hasHealerScopedState =
+    d.healer_status !== undefined ||
+    d.healer_deleted !== undefined ||
+    d.healer_permanently_deleted !== undefined;
+  if (hasHealerScopedState) {
+    const hs = String(d.healer_status || '').toLowerCase().trim();
+    return (
+      hs === 'deleted' ||
+      hs === 'permanently_deleted' ||
+      d.healer_deleted === true ||
+      d.healer_permanently_deleted === true
+    );
+  }
+  const status = String(d.status || d.account_status || '').toLowerCase().trim();
+  return (
+    status === 'deleted' ||
+    status === 'permanently_deleted' ||
+    d.is_deleted === true ||
+    d.deleted === true
+  );
+};
+
 // GET /api/healers/admin-search
 const adminSearchHealers = async (req, res) => {
   try {
@@ -191,6 +214,9 @@ const adminSearchHealers = async (req, res) => {
         const email = d.email || d.contact_email || '';
         const rawStripeStatus = String(d.stripe_connect_status || (d.stripe_account_id ? 'active' : 'pending')).toLowerCase();
         const stripeStatus = rawStripeStatus === 'active' || rawStripeStatus === 'restricted' ? rawStripeStatus : 'pending';
+        const deleted = isHealerDeleted(d);
+        const restricted = isProfileRestricted(d);
+        const accountStatus = deleted ? 'deleted' : (restricted ? 'suspended' : 'active');
 
         return {
           id: doc.id,
@@ -198,6 +224,8 @@ const adminSearchHealers = async (req, res) => {
           email,
           stripeStatus,
           stripeAccountId: d.stripe_account_id || '',
+          isDeleted: deleted,
+          accountStatus,
         };
       })
       .filter(Boolean)

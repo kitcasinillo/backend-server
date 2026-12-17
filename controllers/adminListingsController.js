@@ -81,6 +81,7 @@ const buildListingListItem = (docSnap, healerMap, source = 'session') => {
     deletedBy: d.deleted_by || d.deletedBy || null,
     deletedReason: d.deleted_reason || d.deletedReason || null,
     previousStatus: d.previous_status || null,
+    ownerPermanentlyDeleted: d.owner_permanently_deleted === true,
   };
 };
 
@@ -195,7 +196,7 @@ const getAdminListingDetail = async (req, res) => {
 
     const result = {
       ...base,
-      healerEmail: healer?.email || '',
+      healerEmail: healer?.email || raw.healerEmail || raw.hostEmail || raw.contactEmail || '',
       description: mapDescription(raw),
       durationMinutes: toNumber(raw.duration_minutes || raw.duration || raw.session_duration, 0),
       requiredInformation: Array.isArray(raw.required_information)
@@ -350,6 +351,12 @@ const restoreAdminListing = async (req, res) => {
     const existing = listingSnap.data() || {};
     if (normalizeStatus(existing.status, existing.is_deleted === true) !== 'Deleted') {
       return res.status(400).json({ success: false, error: 'Listing is not deleted' });
+    }
+    if (existing.owner_permanently_deleted === true) {
+      return res.status(400).json({
+        success: false,
+        error: 'Cannot restore this listing because its owner account was permanently deleted.',
+      });
     }
 
     const prevRaw = String(existing.previous_status || '').toLowerCase().trim();

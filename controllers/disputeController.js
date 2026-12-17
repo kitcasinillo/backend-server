@@ -1,5 +1,6 @@
 const { getDatabase } = require('../config/database');
 const { sendEvent } = require('../utils/n8n');
+const { isAuthorizedAdmin } = require('../middleware/requireAdmin');
 const {
   collection,
   addDoc,
@@ -151,6 +152,34 @@ const createDispute = async (req, res) => {
     const body = req.body || {};
     requireFields(body, ['bookingId', 'seekerId', 'healerId', 'type', 'description']);
 
+    // Prevent duplicate active disputes for the same booking
+    const existingSnap = await getDocs(
+      query(collection(db, 'disputes'), where('bookingId', '==', body.bookingId))
+    );
+    const activeExisting = existingSnap.docs.find((d) => !isDisputeClosed(d.data()?.status));
+    if (activeExisting) {
+      return res.status(409).json({
+        success: false,
+        error: 'An active dispute already exists for this booking.',
+        existingDisputeId: activeExisting.id,
+      });
+    }
+
+    const authUid = req.authUser?.uid || null;
+    const requestedInitiator = String(body.initiatedBy || '').toLowerCase().trim();
+    let initiatedBy = 'seeker';
+    if (requestedInitiator === 'healer' && (!authUid || authUid === body.healerId)) {
+      initiatedBy = 'healer';
+    } else if (requestedInitiator === 'seeker' && (!authUid || authUid === body.seekerId)) {
+      initiatedBy = 'seeker';
+    } else if (authUid && authUid === body.healerId && authUid !== body.seekerId) {
+      initiatedBy = 'healer';
+    } else if (authUid && authUid === body.seekerId) {
+      initiatedBy = 'seeker';
+    } else if (requestedInitiator === 'healer') {
+      initiatedBy = 'healer';
+    }
+
     const nowIso = new Date().toISOString();
     const requestedAmount = body.requestedAmount || 0;
     const currency = body.currency || 'USD';
@@ -168,6 +197,7 @@ const createDispute = async (req, res) => {
       healerId: body.healerId,
       seekerName: seekerName || body.seekerName || null,
       healerName: healerName || body.healerName || null,
+      initiatedBy,
       type: body.type,
       status: 'open',
       severity,
@@ -175,13 +205,18 @@ const createDispute = async (req, res) => {
       requestedAmount,
       currency,
       evidence: Array.isArray(body.evidence) ? body.evidence : [],
+      messages: [],
       submittedAt: nowIso,
       responseDueAt: body.responseDueAt || new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString(),
       decisionDueAt: body.decisionDueAt || new Date(Date.now() + 72 * 60 * 60 * 1000).toISOString(),
       seekerEmail: body.seekerEmail || null,
       healerEmail: body.healerEmail || null,
       payments: body.payments || {},
-      audit: { createdAt: nowIso, createdBy: body.seekerId }
+      audit: {
+        createdAt: nowIso,
+        createdBy: authUid || (initiatedBy === 'healer' ? body.healerId : body.seekerId),
+        initiatedBy,
+      }
     };
 
     const disputesRef = collection(db, 'disputes');
@@ -216,6 +251,86 @@ const createDispute = async (req, res) => {
   }
 };
 
+const toIsoOrNull = (value) => {
+  if (!value) return null;
+  if (typeof value === 'string') return value;
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value?.toDate === 'function') return value.toDate().toISOString();
+  if (typeof value?.seconds === 'number') return new Date(value.seconds * 1000).toISOString();
+  return null;
+};
+
+const loadBookingSummaryForDispute = async (db, bookingId) => {
+  if (!bookingId) return null;
+  try {
+    let bookingData = null;
+    let bookingType = 'session';
+
+    const sessionSnap = await getDoc(doc(db, 'bookings', String(bookingId)));
+    if (sessionSnap.exists()) {
+      bookingData = sessionSnap.data() || {};
+    } else {
+      const retreatSnap = await getDoc(doc(db, 'retreat_bookings', String(bookingId)));
+      if (retreatSnap.exists()) {
+        bookingData = retreatSnap.data() || {};
+        bookingType = 'retreat';
+      }
+    }
+
+    if (!bookingData) return null;
+
+    const listingId = String(
+      bookingData.listingId || bookingData.retreatListingId || bookingData.retreatId || ''
+    );
+    let listingTitle = String(
+      bookingData.listingTitle || bookingData.retreatTitle || bookingData.title || bookingData.sessionTitle || ''
+    ).trim();
+
+    if (!listingTitle && listingId) {
+      try {
+        const listingCol = bookingType === 'retreat' ? 'retreat_listings' : 'listings';
+        const listingSnap = await getDoc(doc(db, listingCol, listingId));
+        if (listingSnap.exists()) {
+          const ld = listingSnap.data() || {};
+          listingTitle = String(ld.title || ld.name || '').trim();
+        }
+      } catch {
+        // ignore listing lookup failure
+      }
+    }
+
+    const rawAmount = bookingData.amount ?? bookingData.totalAmount ?? bookingData.price ?? bookingData.paymentAmount;
+    const numericAmount = Number(rawAmount);
+    const baseAmount = Number.isFinite(numericAmount) ? numericAmount : null;
+
+    return {
+      id: String(bookingId),
+      bookingType,
+      listingId,
+      listingTitle: listingTitle || null,
+      sessionDate: toIsoOrNull(
+        bookingData.sessionDate ||
+        bookingData.session_date ||
+        bookingData.startDate ||
+        bookingData.date ||
+        bookingData.createdAt ||
+        bookingData.created_at
+      ),
+      baseAmount,
+      currency: String(bookingData.currency || 'USD').toUpperCase(),
+      paymentIntentId:
+        bookingData.paymentIntentId ||
+        bookingData.payment_intent_id ||
+        bookingData.stripePaymentIntentId ||
+        bookingData.payments?.paymentIntentId ||
+        null,
+    };
+  } catch (err) {
+    console.warn('⚠️ Failed to load booking summary for dispute:', bookingId, err?.message || err);
+    return null;
+  }
+};
+
 // GET /api/disputes/:id
 const getDispute = async (req, res) => {
   try {
@@ -225,8 +340,22 @@ const getDispute = async (req, res) => {
     const ref = doc(db, 'disputes', id);
     const snap = await getDoc(ref);
     if (!snap.exists()) return res.status(404).json({ success: false, error: 'Not found' });
-    const enriched = await enrichDisputeParties(db, id, snap.data(), new Map());
-    return res.json({ success: true, id, dispute: enriched });
+    const rawData = snap.data();
+    const [enriched, bookingSummary] = await Promise.all([
+      enrichDisputeParties(db, id, rawData, new Map()),
+      loadBookingSummaryForDispute(db, rawData?.bookingId),
+    ]);
+    const responseDispute = {
+      ...enriched,
+      ...(bookingSummary
+        ? {
+            listingId: enriched.listingId || bookingSummary.listingId || '',
+            listingTitle: enriched.listingTitle || bookingSummary.listingTitle || '',
+            booking: bookingSummary,
+          }
+        : {}),
+    };
+    return res.json({ success: true, id, dispute: responseDispute });
   } catch (err) {
     console.error('❌ Error fetching dispute:', err);
     res.status(500).json({ success: false, error: err.message });
@@ -320,9 +449,26 @@ const respond = async (req, res) => {
     if (!snap.exists()) return res.status(404).json({ success: false, error: 'Not found' });
     const data = snap.data();
     const nowIso = new Date().toISOString();
+    const cleanStatement = typeof healerStatement === 'string' ? healerStatement.trim() : '';
+    const existingMessages = Array.isArray(data.messages) ? data.messages : [];
+    const nextMessages = cleanStatement
+      ? [
+          ...existingMessages,
+          {
+            id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+            senderId: req.authUser?.uid || data.healerId || null,
+            senderRole: 'healer',
+            senderName: data.healerName || 'Healer',
+            text: cleanStatement,
+            evidenceUrl: evidence?.url || null,
+            createdAt: nowIso,
+          },
+        ]
+      : existingMessages;
     const updated = {
       ...data,
-      healerStatement: healerStatement || data.healerStatement || null,
+      healerStatement: cleanStatement || data.healerStatement || null,
+      messages: nextMessages,
       status: 'in_review',
       updatedAt: nowIso
     };
@@ -350,6 +496,240 @@ const respond = async (req, res) => {
   }
 };
 
+const isDisputeClosed = (status) => {
+  const s = String(status || '').toLowerCase().trim();
+  return s === 'resolved' || s.startsWith('resolved_') || s === 'denied' || s === 'closed';
+};
+
+// POST /api/disputes/:id/messages (append-only moderated dispute timeline)
+const addMessage = async (req, res) => {
+  try {
+    const db = getDatabase();
+    if (!db) return res.status(500).json({ success: false, error: 'Database not initialized' });
+
+    const id = req.params.id;
+    const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    const cleanEvidenceUrl = typeof req.body?.evidenceUrl === 'string' ? req.body.evidenceUrl.trim() : '';
+
+    if (!rawText) {
+      return res.status(400).json({ success: false, error: 'Message text is required.' });
+    }
+    if (rawText.length > 4000) {
+      return res.status(400).json({ success: false, error: 'Message must be 4000 characters or fewer.' });
+    }
+
+    const ref = doc(db, 'disputes', id);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return res.status(404).json({ success: false, error: 'Dispute not found.' });
+
+    const data = snap.data() || {};
+    if (isDisputeClosed(data.status)) {
+      return res.status(400).json({
+        success: false,
+        error: 'This dispute is closed and no longer accepts new messages.',
+      });
+    }
+
+    const authUid = req.authUser?.uid || null;
+    const isAdmin = await isAuthorizedAdmin(req.authUser?.claims);
+    const requestedRole = String(req.body?.senderRole || '').toLowerCase().trim();
+    const preferAdmin = (req.body?.asAdmin === true || requestedRole === 'admin') && isAdmin;
+
+    let senderRole = null;
+    if (preferAdmin) {
+      senderRole = 'admin';
+    } else if (requestedRole === 'healer' && authUid && authUid === data.healerId) {
+      senderRole = 'healer';
+    } else if (requestedRole === 'seeker' && authUid && authUid === data.seekerId) {
+      senderRole = 'seeker';
+    } else if (authUid && authUid === data.seekerId) {
+      senderRole = 'seeker';
+    } else if (authUid && authUid === data.healerId) {
+      senderRole = 'healer';
+    } else if (isAdmin) {
+      senderRole = 'admin';
+    } else {
+      return res.status(403).json({
+        success: false,
+        error: 'You are not authorized to post messages on this dispute.',
+      });
+    }
+
+    const senderName =
+      senderRole === 'seeker'
+        ? (data.seekerName || req.authUser?.claims?.name || req.authUser?.email || 'Seeker')
+        : senderRole === 'healer'
+          ? (data.healerName || req.authUser?.claims?.name || req.authUser?.email || 'Healer')
+          : (req.authUser?.claims?.name || 'Admin Support');
+
+    const nowIso = new Date().toISOString();
+    const messageItem = {
+      id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      senderId: authUid,
+      senderRole,
+      senderName,
+      text: rawText,
+      evidenceUrl: cleanEvidenceUrl || null,
+      createdAt: nowIso,
+    };
+
+    const nextMessages = [...(Array.isArray(data.messages) ? data.messages : []), messageItem];
+    const nextStatus =
+      senderRole === 'healer' && String(data.status || 'open').toLowerCase() === 'open'
+        ? 'in_review'
+        : (data.status || 'open');
+
+    const updated = {
+      ...data,
+      messages: nextMessages,
+      status: nextStatus,
+      updatedAt: nowIso,
+    };
+
+    if (senderRole === 'healer') {
+      updated.healerStatement = rawText;
+    }
+
+    if (cleanEvidenceUrl) {
+      const evItem = {
+        party: senderRole,
+        type: 'url',
+        url: cleanEvidenceUrl,
+        label: `${senderName} Evidence`,
+        createdAt: nowIso,
+      };
+      updated.evidence = [...(Array.isArray(data.evidence) ? data.evidence : []), evItem];
+    }
+
+    await setDoc(ref, updated, { merge: true });
+
+    try {
+      await sendEvent('dispute.updated', {
+        id,
+        bookingId: data.bookingId,
+        status: updated.status,
+        type: data.type,
+        lastChange: 'message_added',
+        senderRole,
+      }, { meta: { source: 'backend:disputeController' } });
+    } catch (n8nErr) {
+      console.warn('⚠️ Failed to emit dispute.updated (message added):', n8nErr?.message || n8nErr);
+    }
+
+    return res.status(201).json({ success: true, id, message: messageItem, dispute: updated });
+  } catch (err) {
+    console.error('❌ Error adding dispute message:', err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+};
+
+// POST /api/disputes/:id/resolve (seeker, healer, or admin marks dispute as resolved)
+const resolveDispute = async (req, res) => {
+  try {
+    const db = getDatabase();
+    if (!db) return res.status(500).json({ success: false, error: 'Database not initialized' });
+
+    const id = req.params.id;
+    const cleanNotes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : '';
+
+    const ref = doc(db, 'disputes', id);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return res.status(404).json({ success: false, error: 'Dispute not found.' });
+
+    const data = snap.data() || {};
+    if (isDisputeClosed(data.status)) {
+      return res.status(400).json({
+        success: false,
+        error: 'This dispute is already resolved or closed.',
+      });
+    }
+
+    const authUid = req.authUser?.uid || null;
+    const isAdmin = await isAuthorizedAdmin(req.authUser?.claims);
+    const requestedRole = String(req.body?.resolvedByRole || req.body?.senderRole || '').toLowerCase().trim();
+    const preferAdmin = (req.body?.asAdmin === true || requestedRole === 'admin') && isAdmin;
+
+    let resolvedByRole = null;
+    if (preferAdmin) {
+      resolvedByRole = 'admin';
+    } else if (requestedRole === 'healer' && authUid && authUid === data.healerId) {
+      resolvedByRole = 'healer';
+    } else if (requestedRole === 'seeker' && authUid && authUid === data.seekerId) {
+      resolvedByRole = 'seeker';
+    } else if (authUid && authUid === data.seekerId) {
+      resolvedByRole = 'seeker';
+    } else if (authUid && authUid === data.healerId) {
+      resolvedByRole = 'healer';
+    } else if (isAdmin) {
+      resolvedByRole = 'admin';
+    } else {
+      return res.status(403).json({
+        success: false,
+        error: 'You are not authorized to resolve this dispute.',
+      });
+    }
+
+    const resolvedByName =
+      resolvedByRole === 'seeker'
+        ? (data.seekerName || req.authUser?.claims?.name || req.authUser?.email || 'Seeker')
+        : resolvedByRole === 'healer'
+          ? (data.healerName || req.authUser?.claims?.name || req.authUser?.email || 'Healer')
+          : (req.authUser?.claims?.name || 'Admin Support');
+
+    const nowIso = new Date().toISOString();
+    const resolutionMessage = {
+      id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      senderId: authUid,
+      senderRole: resolvedByRole,
+      senderName: resolvedByName,
+      text: cleanNotes ? `Marked dispute as resolved: ${cleanNotes}` : 'Marked dispute as resolved.',
+      evidenceUrl: null,
+      createdAt: nowIso,
+    };
+
+    const updated = {
+      ...data,
+      status: 'resolved',
+      messages: [...(Array.isArray(data.messages) ? data.messages : []), resolutionMessage],
+      resolution: {
+        resolvedBy: authUid,
+        resolvedByRole,
+        resolvedByName,
+        notes: cleanNotes || null,
+        resolvedAt: nowIso,
+      },
+      decision: data.decision || {
+        outcome: 'resolved',
+        notes: cleanNotes || `Marked as resolved by ${resolvedByRole}`,
+        decidedAt: nowIso,
+        decidedBy: resolvedByName,
+      },
+      updatedAt: nowIso,
+    };
+
+    await setDoc(ref, updated, { merge: true });
+
+    try {
+      await sendEvent('dispute.resolved', {
+        id,
+        bookingId: data.bookingId,
+        type: data.type,
+        severity: data.severity,
+        status: updated.status,
+        resolvedByRole,
+        decision: updated.decision,
+      }, { meta: { source: 'backend:disputeController' } });
+    } catch (n8nErr) {
+      console.warn('⚠️ Failed to emit dispute.resolved:', n8nErr?.message || n8nErr);
+    }
+
+    return res.json({ success: true, id, dispute: updated });
+  } catch (err) {
+    console.error('❌ Error resolving dispute:', err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+};
+
 // POST /api/disputes/:id/decision (moderator)
 const decide = async (req, res) => {
   try {
@@ -373,18 +753,20 @@ const decide = async (req, res) => {
     await setDoc(ref, updated, { merge: true });
 
     try {
-      const [seekerName, healerName] = await Promise.all([
+      const [resolvedSeekerName, resolvedHealerName] = await Promise.all([
         resolveProfileName(db, data.seekerId),
         resolveProfileName(db, data.healerId),
       ]);
+      const seekerName = data.seekerName || resolvedSeekerName || null;
+      const healerName = data.healerName || resolvedHealerName || null;
       await sendEvent('dispute.resolved', {
         id,
         bookingId: data.bookingId,
         type: data.type,
         status,
         decision: updated.decision,
-        seekerName: seekerName || null,
-        healerName: healerName || null,
+        seekerName,
+        healerName,
         seeker: { id: data.seekerId, email: data.seekerEmail },
         healer: { id: data.healerId, email: data.healerEmail }
       }, { meta: { source: 'backend:disputeController' } });
@@ -410,10 +792,12 @@ const notifyEmail = async (req, res) => {
     if (!snap.exists()) return res.status(404).json({ success: false, error: 'Not found' });
     const d = snap.data();
 
-    const [seekerName, healerName] = await Promise.all([
+    const [resolvedSeekerName, resolvedHealerName] = await Promise.all([
       resolveProfileName(db, d.seekerId),
       resolveProfileName(db, d.healerId),
     ]);
+    const seekerName = d.seekerName || resolvedSeekerName || null;
+    const healerName = d.healerName || resolvedHealerName || null;
     const payload = {
       id,
       bookingId: d.bookingId,
@@ -422,8 +806,8 @@ const notifyEmail = async (req, res) => {
       severity: d.severity,
       requestedAmount: d.requestedAmount,
       currency: d.currency,
-      seekerName: seekerName || null,
-      healerName: healerName || null,
+      seekerName,
+      healerName,
       seeker: { id: d.seekerId, email: d.seekerEmail },
       healer: { id: d.healerId, email: d.healerEmail },
       submittedAt: d.submittedAt,
@@ -462,6 +846,8 @@ module.exports = {
   listDisputes,
   addEvidence,
   respond,
+  addMessage,
+  resolveDispute,
   decide,
   notifyEmail,
   deleteDispute

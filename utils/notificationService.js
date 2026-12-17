@@ -462,7 +462,8 @@ class NotificationService {
       }
 
       const formattedRole = String(role).toUpperCase();
-      const subject = `🔔 New ${formattedRole} Signup: ${userName || userEmail}`;
+      // LESSON-002: no subject emojis, strict EMAIL_USER alignment, include replyTo
+      const subject = `New ${formattedRole} Signup: ${userName || userEmail}`;
 
       const html = generateAdminSignupNotificationEmail({
         email: userEmail,
@@ -482,6 +483,7 @@ class NotificationService {
 
       const info = await this.emailTransporter.sendMail({
         from: fromAddress,
+        replyTo: process.env.EMAIL_USER || undefined,
         to: adminEmail,
         subject,
         html,

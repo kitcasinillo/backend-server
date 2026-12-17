@@ -186,8 +186,14 @@ const initializeSettings = async () => {
   }
 };
 
+const sanitizePublicSettings = (raw = {}) => {
+  if (!raw || typeof raw !== 'object') return raw;
+  const { admin_bootstrap, ...safe } = raw;
+  return safe;
+};
+
 /**
- * Get all settings
+ * Get all public settings (redacts sensitive admin_bootstrap credentials)
  */
 const getSettings = async (_req, res) => {
   try {
@@ -207,20 +213,20 @@ const getSettings = async (_req, res) => {
       const defaultSettings = await initializeSettings();
       return res.json({
         success: true,
-        data: defaultSettings,
+        data: sanitizePublicSettings(defaultSettings),
         message: 'Default settings returned'
       });
     }
 
     res.json({
       success: true,
-      data: settingsSnap.data()
+      data: sanitizePublicSettings(settingsSnap.data())
     });
   } catch (error) {
     console.error('Error fetching settings:', error);
     res.status(500).json({
       success: false,
-      error: error.message
+      error: 'Failed to load settings'
     });
   }
 };

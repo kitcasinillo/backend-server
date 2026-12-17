@@ -1,4 +1,6 @@
 const express = require('express');
+const { requireAdmin } = require('../middleware/requireAdmin');
+const { requireAuth } = require('../middleware/requireAuth');
 const {
   scanAndFlagMessage,
   listRedFlags,
@@ -9,10 +11,10 @@ const {
 
 const router = express.Router();
 
-router.post('/red-flags/scan', scanAndFlagMessage);
-router.get('/red-flags/summary', getRedFlagsSummary);
-router.get('/red-flags', listRedFlags);
-router.patch('/red-flags/:id', updateRedFlag);
-router.delete('/red-flags/:id', deleteRedFlag);
+router.post('/red-flags/scan', requireAuth, scanAndFlagMessage);
+router.get('/red-flags/summary', requireAdmin, getRedFlagsSummary);
+router.get('/red-flags', requireAdmin, listRedFlags);
+router.patch('/red-flags/:id', requireAdmin, updateRedFlag);
+router.delete('/red-flags/:id', requireAdmin, deleteRedFlag);
 
 module.exports = router;

@@ -30,20 +30,28 @@ router.post('/n8n/account-signup', async (req, res) => {
   try {
     const { userId, email, name, role } = req.body || {};
     if (!userId || !email || !name) {
-      return res.status(400).json({ success: false, error: 'userId and email are required' });
+      return res.status(400).json({ success: false, error: 'userId, email, and name are required' });
     }
 
     const notificationService = new NotificationService();
     const userRole = role || 'seeker';
-    const welcomeResult = await notificationService.sendWelcomeEmail(email, name, userRole);
-    const adminNotifResult = await notificationService.sendAdminSignupNotification(email, name, userRole, userId);
+    const [welcomeResult, adminNotifResult] = await Promise.all([
+      notificationService.sendWelcomeEmail(email, name, userRole),
+      notificationService.sendAdminSignupNotification(email, name, userRole, userId),
+    ]);
 
-    const result = await sendEvent('account.signup', {
-      userId,
-      name,
-      email,
-      role: userRole,
-    }, { meta: { source: 'backend:n8nRoutes' } });
+    let result = { skipped: true };
+    try {
+      result = await sendEvent('account.signup', {
+        userId,
+        name,
+        email,
+        role: userRole,
+      }, { meta: { source: 'backend:n8nRoutes' } });
+    } catch (n8nErr) {
+      console.warn('⚠️ n8n account.signup forward failed (SMTP emails already handled):', n8nErr?.message || n8nErr);
+      result = { success: false, error: n8nErr?.message || 'n8n forward failed' };
+    }
     res.json({ success: true, result, welcomeEmail: welcomeResult, adminNotification: adminNotifResult });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });

@@ -66,7 +66,16 @@ async function scanAndFlagMessage(req, res) {
       bookingPaymentStatus = null,
     } = req.body || {};
 
-    if (!bookingId || !text || !senderId) {
+    const authenticatedUid = req.authUser?.uid || null;
+    if (authenticatedUid && senderId && String(senderId) !== authenticatedUid) {
+      return res.status(403).json({
+        success: false,
+        error: 'senderId does not match authenticated user',
+      });
+    }
+    const verifiedSenderId = authenticatedUid || senderId;
+
+    if (!bookingId || !text || !verifiedSenderId) {
       return res.status(400).json({
         success: false,
         error: 'bookingId, text, and senderId are required',
@@ -95,7 +104,7 @@ async function scanAndFlagMessage(req, res) {
       bookingId: String(bookingId),
       messageId: messageId ? String(messageId) : null,
       text: String(text),
-      senderId: String(senderId),
+      senderId: String(verifiedSenderId),
       senderName: String(senderName || 'Unknown User'),
       senderType: senderType === 'healer' ? 'healer' : 'seeker',
       receiverId: receiverId ? String(receiverId) : null,
@@ -255,7 +264,8 @@ async function getRedFlagsSummary(req, res) {
 async function updateRedFlag(req, res) {
   try {
     const { id } = req.params;
-    const { status, adminNotes, actionTaken, reviewedBy } = req.body || {};
+    const { status, adminNotes, actionTaken } = req.body || {};
+    const authenticatedAdmin = req.adminUser?.email || req.adminUser?.uid || null;
 
     if (!id) {
       return res.status(400).json({ success: false, error: 'Alert ID is required' });
@@ -292,10 +302,11 @@ async function updateRedFlag(req, res) {
     if (status) updates.status = status;
     if (typeof adminNotes === 'string') updates.adminNotes = adminNotes;
     if (actionTaken) updates.actionTaken = actionTaken;
-    if (reviewedBy) {
-      updates.reviewedBy = reviewedBy;
-      updates.reviewedAt = now;
+    if (status === 'open') {
+      updates.reviewedBy = null;
+      updates.reviewedAt = null;
     } else if (status && status !== 'open') {
+      if (authenticatedAdmin) updates.reviewedBy = authenticatedAdmin;
       updates.reviewedAt = now;
     }
 

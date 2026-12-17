@@ -1,4 +1,5 @@
 const express = require('express');
+const { requireAdmin } = require('../middleware/requireAdmin');
 const { collectAnalyticsEvent, getAnalyticsStats, resetAnalyticsTrackers } = require('../controllers/analyticsController');
 
 const router = express.Router();
@@ -8,19 +9,19 @@ router.post('/v1/analytics/collect', collectAnalyticsEvent);
 router.post('/analytics/collect', collectAnalyticsEvent);
 router.post('/collect', collectAnalyticsEvent);
 
-// Reset Trackers Endpoints
-router.post('/v1/analytics/reset', resetAnalyticsTrackers);
-router.post('/admin/analytics/reset', resetAnalyticsTrackers);
-router.post('/analytics/reset', resetAnalyticsTrackers);
-router.post('/reset', resetAnalyticsTrackers);
+// Reset Trackers Endpoints (admin only)
+router.post('/v1/analytics/reset', requireAdmin, resetAnalyticsTrackers);
+router.post('/admin/analytics/reset', requireAdmin, resetAnalyticsTrackers);
+router.post('/analytics/reset', requireAdmin, resetAnalyticsTrackers);
+router.post('/reset', requireAdmin, resetAnalyticsTrackers);
 
-// Admin Stats API endpoints
-router.get('/v1/analytics/stats', getAnalyticsStats);
-router.get('/admin/analytics/stats', getAnalyticsStats);
-router.get('/admin/reports/analytics', getAnalyticsStats);
-router.get('/reports/analytics', getAnalyticsStats);
-router.get('/analytics/stats', getAnalyticsStats);
-router.get('/analytics', getAnalyticsStats);
-router.get('/stats', getAnalyticsStats);
+// Admin Stats API endpoints (admin only)
+router.get('/v1/analytics/stats', requireAdmin, getAnalyticsStats);
+router.get('/admin/analytics/stats', requireAdmin, getAnalyticsStats);
+router.get('/admin/reports/analytics', requireAdmin, getAnalyticsStats);
+router.get('/reports/analytics', requireAdmin, getAnalyticsStats);
+router.get('/analytics/stats', requireAdmin, getAnalyticsStats);
+router.get('/analytics', requireAdmin, getAnalyticsStats);
+router.get('/stats', requireAdmin, getAnalyticsStats);
 
 module.exports = router;

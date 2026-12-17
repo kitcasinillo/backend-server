@@ -20,6 +20,17 @@ const VALID_IMPACTS = ['nice_to_have', 'important', 'critical'];
 const VALID_STATUSES = ['new', 'under_review', 'planned', 'in_progress', 'completed', 'declined'];
 const VALID_APP_SOURCES = ['seeker-app', 'healer-app', 'retreats-app', 'email_prompt', 'booking_email'];
 const COOLDOWN_DAYS = 30;
+const FEEDBACK_RATE_WINDOW_MS = 15 * 60 * 1000;
+const FEEDBACK_RATE_MAX = 15;
+const feedbackSubmitAttempts = new Map();
+
+const escapeHtml = (str) =>
+  String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 
 const toIso = (value) => {
   if (!value) return new Date().toISOString();
@@ -57,6 +68,21 @@ const serializeFeedback = (id, data = {}) => ({
  */
 async function submitFeedback(req, res) {
   try {
+    // Basic per-IP rate limiting to prevent public feedback flooding
+    const ip = req.ip || req.headers?.['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown';
+    const nowMs = Date.now();
+    const rateEntry = feedbackSubmitAttempts.get(ip);
+    if (!rateEntry || nowMs > rateEntry.resetAt) {
+      feedbackSubmitAttempts.set(ip, { count: 1, resetAt: nowMs + FEEDBACK_RATE_WINDOW_MS });
+    } else if (rateEntry.count >= FEEDBACK_RATE_MAX) {
+      return res.status(429).json({
+        success: false,
+        error: 'Too many feedback submissions. Please try again later.',
+      });
+    } else {
+      rateEntry.count += 1;
+    }
+
     const {
       title,
       description,
@@ -96,6 +122,14 @@ async function submitFeedback(req, res) {
       return res.status(503).json({ success: false, error: 'Database not initialized' });
     }
 
+    const cleanEmail = userEmail ? String(userEmail).trim().slice(0, 160) : null;
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please provide a valid email address',
+      });
+    }
+
     const now = new Date().toISOString();
     const payload = {
       title: cleanTitle.slice(0, 160),
@@ -107,7 +141,7 @@ async function submitFeedback(req, res) {
       pageUrl: String(pageUrl || '/').slice(0, 250),
       userId: userId ? String(userId) : null,
       userName: String(userName || (normalizedSource === 'retreats-app' ? 'Retreat Visitor' : 'User')).slice(0, 120),
-      userEmail: userEmail ? String(userEmail).trim().slice(0, 160) : null,
+      userEmail: cleanEmail,
       userRole: normalizedSource === 'retreats-app' && !userId
         ? 'guest'
         : ['seeker', 'healer'].includes(userRole)
@@ -233,7 +267,8 @@ async function getFeedbackSummary(req, res) {
 async function updateFeedback(req, res) {
   try {
     const { id } = req.params;
-    const { status, impact, adminNotes, reviewedBy, notifyUser = false, resolutionMessage = '' } = req.body || {};
+    const { status, impact, adminNotes, notifyUser = false, resolutionMessage = '' } = req.body || {};
+    const authenticatedAdmin = req.adminUser?.email || req.adminUser?.uid || null;
 
     if (!id) {
       return res.status(400).json({ success: false, error: 'Feedback ID is required' });
@@ -261,7 +296,7 @@ async function updateFeedback(req, res) {
     if (status) updates.status = status;
     if (impact) updates.impact = impact;
     if (typeof adminNotes === 'string') updates.adminNotes = adminNotes;
-    if (reviewedBy) updates.reviewedBy = reviewedBy;
+    if (authenticatedAdmin) updates.reviewedBy = authenticatedAdmin;
 
     await updateDoc(ref, updates);
     const updatedSnap = await getDoc(ref);
@@ -286,12 +321,13 @@ async function updateFeedback(req, res) {
             declined: 'Declined',
           };
           const statusLabel = statusLabelMap[serialized.status] || serialized.status;
-          const greeting = serialized.userName && serialized.userName !== 'Guest' && serialized.userName !== 'Retreat Visitor'
+          const greetingPlain = serialized.userName && serialized.userName !== 'Guest' && serialized.userName !== 'Retreat Visitor'
             ? `Hi ${serialized.userName},`
             : 'Hi there,';
+          const greetingHtml = escapeHtml(greetingPlain);
           const cleanNote = String(resolutionMessage || '').trim();
-          const escapedNote = cleanNote.replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br/>');
-          const escapedTitle = serialized.title.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+          const escapedNote = escapeHtml(cleanNote).replace(/\n/g, '<br/>');
+          const escapedTitle = escapeHtml(serialized.title);
 
           const noteHtml = cleanNote
             ? `<div style="margin: 16px 0; padding: 14px 16px; background: #f8fafc; border-left: 4px solid #01A3B4; border-radius: 6px; color: #334155; font-size: 14px; line-height: 1.6;">${escapedNote}</div>`
@@ -304,7 +340,7 @@ async function updateFeedback(req, res) {
           const html = `
             <div style="font-family: Arial, Helvetica, sans-serif; max-width: 580px; margin: 0 auto; padding: 24px; color: #1e293b;">
               <h2 style="margin: 0 0 14px; color: #0f172a; font-size: 20px;">Feedback Status Update</h2>
-              <p style="margin: 0 0 14px; color: #334155; line-height: 1.6;">${greeting}</p>
+              <p style="margin: 0 0 14px; color: #334155; line-height: 1.6;">${greetingHtml}</p>
               <p style="margin: 0 0 14px; color: #334155; line-height: 1.6;">
                 Thank you for sharing your feedback with UltraHealers. Your submission
                 <strong>"${escapedTitle}"</strong> has been updated to:
@@ -319,7 +355,7 @@ async function updateFeedback(req, res) {
               </p>
             </div>
           `;
-          const text = `${greeting}\n\nThank you for sharing your feedback with UltraHealers. Your submission "${serialized.title}" has been updated to: ${statusLabel}.\n${noteText}\nWe appreciate you helping us make UltraHealers better for everyone.\n\nWarm regards,\nThe UltraHealers Team`;
+          const text = `${greetingPlain}\n\nThank you for sharing your feedback with UltraHealers. Your submission "${serialized.title}" has been updated to: ${statusLabel}.\n${noteText}\nWe appreciate you helping us make UltraHealers better for everyone.\n\nWarm regards,\nThe UltraHealers Team`;
 
           await transporter.sendMail({
             from: `UltraHealers <${fromEmail}>`,
@@ -391,9 +427,9 @@ async function sendFeedbackPromptEmail(req, res) {
       recipientName = '',
       userRole = 'seeker',
       customMessage = '',
-      sentBy = 'Admin',
       force = false,
     } = req.body || {};
+    const sentBy = req.adminUser?.email || req.adminUser?.uid || 'Admin';
 
     const cleanEmail = String(recipientEmail || '').trim().toLowerCase();
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
@@ -442,9 +478,10 @@ async function sendFeedbackPromptEmail(req, res) {
           : (process.env.SEEKER_APP_URL || 'https://app.ultrahealers.com').replace(/\/+$/, '');
 
     const feedbackLink = `${targetAppUrl}/?feedback=1&source=email_prompt`;
-    const greeting = recipientName ? `Hi ${String(recipientName).trim()},` : 'Hi there,';
+    const greetingPlain = recipientName ? `Hi ${String(recipientName).trim()},` : 'Hi there,';
+    const greetingHtml = escapeHtml(greetingPlain);
     const customBlock = customMessage
-      ? `<p style="margin: 0 0 16px; color: #334155; line-height: 1.6;">${String(customMessage).trim().replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`
+      ? `<p style="margin: 0 0 16px; color: #334155; line-height: 1.6;">${escapeHtml(String(customMessage).trim()).replace(/\n/g, '<br/>')}</p>`
       : '';
     const customPlain = customMessage ? `\n${String(customMessage).trim()}\n` : '';
 
@@ -452,7 +489,7 @@ async function sendFeedbackPromptEmail(req, res) {
     const html = `
       <div style="font-family: Arial, Helvetica, sans-serif; max-width: 580px; margin: 0 auto; padding: 24px; color: #1e293b;">
         <h2 style="margin: 0 0 16px; color: #0f172a; font-size: 20px;">We would love your feedback</h2>
-        <p style="margin: 0 0 14px; color: #334155; line-height: 1.6;">${greeting}</p>
+        <p style="margin: 0 0 14px; color: #334155; line-height: 1.6;">${greetingHtml}</p>
         <p style="margin: 0 0 16px; color: #334155; line-height: 1.6;">
           We are continuously improving UltraHealers based on what our community needs most.
           If there is a feature you would love to see or something we can make better, we would be grateful to hear from you.
@@ -472,7 +509,7 @@ async function sendFeedbackPromptEmail(req, res) {
       </div>
     `;
 
-    const text = `${greeting}\n\nWe are continuously improving UltraHealers based on what our community needs most. If there is a feature you would love to see or something we can make better, we would be grateful to hear from you.\n${customPlain}\nShare a Feature Request: ${feedbackLink}\n\nWarm regards,\nThe UltraHealers Team`;
+    const text = `${greetingPlain}\n\nWe are continuously improving UltraHealers based on what our community needs most. If there is a feature you would love to see or something we can make better, we would be grateful to hear from you.\n${customPlain}\nShare a Feature Request: ${feedbackLink}\n\nWarm regards,\nThe UltraHealers Team`;
 
     // LESSON-002: strict from alignment with EMAIL_USER, include replyTo, no subject emojis
     const fromEmail = process.env.EMAIL_USER;

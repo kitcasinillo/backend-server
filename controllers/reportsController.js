@@ -441,8 +441,19 @@ const getRetreatReportData = async (req, res) => {
     const now = new Date();
 
     if (startDate && endDate) {
-      startIso = new Date(startDate).toISOString();
-      endIso = new Date(endDate).toISOString();
+      const startObj = new Date(startDate);
+      const endObj = new Date(endDate);
+      if (Number.isNaN(startObj.getTime()) || Number.isNaN(endObj.getTime())) {
+        return res.status(400).json({ success: false, error: 'Invalid startDate or endDate' });
+      }
+      if (/^\d{4}-\d{2}-\d{2}$/.test(String(startDate).trim())) {
+        startObj.setUTCHours(0, 0, 0, 0);
+      }
+      if (/^\d{4}-\d{2}-\d{2}$/.test(String(endDate).trim())) {
+        endObj.setUTCHours(23, 59, 59, 999);
+      }
+      startIso = startObj.toISOString();
+      endIso = endObj.toISOString();
     } else {
       endIso = now.toISOString();
       if (range === 'Today') {
@@ -729,8 +740,19 @@ const getFinancialReportData = async (req, res) => {
     const now = new Date();
 
     if (startDate && endDate) {
-      startIso = new Date(startDate).toISOString();
-      endIso = new Date(endDate).toISOString();
+      const startObj = new Date(startDate);
+      const endObj = new Date(endDate);
+      if (Number.isNaN(startObj.getTime()) || Number.isNaN(endObj.getTime())) {
+        return res.status(400).json({ success: false, error: 'Invalid startDate or endDate' });
+      }
+      if (/^\d{4}-\d{2}-\d{2}$/.test(String(startDate).trim())) {
+        startObj.setUTCHours(0, 0, 0, 0);
+      }
+      if (/^\d{4}-\d{2}-\d{2}$/.test(String(endDate).trim())) {
+        endObj.setUTCHours(23, 59, 59, 999);
+      }
+      startIso = startObj.toISOString();
+      endIso = endObj.toISOString();
     } else {
       endIso = now.toISOString();
       if (range === 'Today') {
@@ -762,8 +784,22 @@ const getFinancialReportData = async (req, res) => {
         (typeof data.listingTitle === 'string' && data.listingTitle.toLowerCase().includes('retreat')) ||
         (typeof data.title === 'string' && data.title.toLowerCase().includes('retreat'))
       );
-      const status = typeof data.status === 'string' ? data.status : (data.status?.state || 'unknown');
-      const isValid = status !== 'failed' && status !== 'cancelled';
+      const rawStatus = data.status;
+      const statusStr = typeof rawStatus === 'string' ? rawStatus.toLowerCase() : String(rawStatus?.state || 'unknown').toLowerCase();
+      const paymentStatusStr = String(data.paymentStatus || data.payment_status || '').toLowerCase();
+      const isCancelledFlag =
+        rawStatus &&
+        typeof rawStatus === 'object' &&
+        (rawStatus['booking-cancelled'] === true ||
+          rawStatus['cancelled-by-healer'] === true ||
+          rawStatus['cancelled-by-seeker'] === true ||
+          rawStatus.refunded === true);
+      const isInvalidStatus =
+        ['failed', 'cancelled', 'canceled', 'refunded', 'declined'].includes(statusStr) ||
+        ['failed', 'cancelled', 'canceled', 'refunded'].includes(paymentStatusStr) ||
+        isCancelledFlag;
+      const isValid = !isInvalidStatus;
+      const status = statusStr;
 
       return {
         id: d.id,
@@ -813,12 +849,13 @@ const getFinancialReportData = async (req, res) => {
     );
 
     // =====================================================
-    // 3. Commission Breakdown (using commissionCalculator pattern)
+    // 3. Commission Breakdown (aligned with config/commission.js: 10% healer / 5% seeker)
     // =====================================================
-    const HEALER_COMMISSION_PCT = 0.20;
-    const SEEKER_FEE_PCT = 0.10;
-    const STRIPE_FEE_PCT = 0.029;
-    const STRIPE_FEE_FIXED = 0.30;
+    const COMMISSION_CONFIG = require('../config/commission');
+    const HEALER_COMMISSION_PCT = (COMMISSION_CONFIG.HEALER_COMMISSION_PERCENT || 10) / 100;
+    const SEEKER_FEE_PCT = (COMMISSION_CONFIG.SEEKER_FEE_PERCENT || 5) / 100;
+    const STRIPE_FEE_PCT = (COMMISSION_CONFIG.PROCESSING_FEE_PERCENT || 2.9) / 100;
+    const STRIPE_FEE_FIXED = (COMMISSION_CONFIG.PROCESSING_FEE_FIXED || 30) / 100;
 
     const calcBreakdown = (amount) => {
       const healerCommission = Math.round(amount * HEALER_COMMISSION_PCT * 100) / 100;
@@ -1448,7 +1485,11 @@ const getDisputeReportData = async (req, res) => {
     const healerMap = {};
     allDisputes.forEach(d => {
       if (!d.healerId) return;
-      if (!healerMap[d.healerId]) healerMap[d.healerId] = { name: d.healerName, count: 0 };
+      if (!healerMap[d.healerId]) {
+        healerMap[d.healerId] = { name: d.healerName, count: 0 };
+      } else if ((!healerMap[d.healerId].name || healerMap[d.healerId].name === 'Unknown Healer') && d.healerName && d.healerName !== 'Unknown Healer') {
+        healerMap[d.healerId].name = d.healerName;
+      }
       healerMap[d.healerId].count++;
     });
     const healerRepeatDisputes = Object.entries(healerMap)

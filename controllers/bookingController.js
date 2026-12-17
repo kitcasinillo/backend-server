@@ -6,20 +6,22 @@ const {
   generateSeekerEmail, 
   generateSeekerText 
 } = require('../utils/emailTemplates');
-const { collection, addDoc, query, where, getDocs, doc, getDoc } = require('firebase/firestore');
+const { collection, addDoc, query, where, getDocs, doc, getDoc, updateDoc } = require('firebase/firestore');
+const { getStripe } = require('../config/stripe');
 
-const isProfileRestricted = (d = {}) => {
-  const hasHealerScopedState =
-    d.healer_status !== undefined || d.healer_suspended !== undefined || d.healer_deleted !== undefined;
-  if (hasHealerScopedState) {
-    const hs = String(d.healer_status || '').toLowerCase();
+const isRoleRestricted = (d = {}, role = 'healer') => {
+  const hasScopedState =
+    d[`${role}_status`] !== undefined || d[`${role}_suspended`] !== undefined || d[`${role}_deleted`] !== undefined;
+  if (hasScopedState) {
+    const rs = String(d[`${role}_status`] || '').toLowerCase();
     return (
-      hs === 'deleted' ||
-      hs === 'suspended' ||
-      hs === 'blocked' ||
-      hs === 'inactive' ||
-      d.healer_deleted === true ||
-      d.healer_suspended === true
+      rs === 'deleted' ||
+      rs === 'permanently_deleted' ||
+      rs === 'suspended' ||
+      rs === 'blocked' ||
+      rs === 'inactive' ||
+      d[`${role}_deleted`] === true ||
+      d[`${role}_suspended`] === true
     );
   }
   const status = String(d.status || d.account_status || '').toLowerCase();
@@ -36,6 +38,7 @@ const isProfileRestricted = (d = {}) => {
     d.is_disabled === true
   );
 };
+const isProfileRestricted = (d = {}) => isRoleRestricted(d, 'healer');
 const { sendEvent: sendN8nEvent } = require('../utils/n8n');
 const { isHealerProfileVerified } = require('../utils/healerVerification');
 
@@ -111,6 +114,22 @@ const createBooking = async (req, res) => {
     const db = getDatabase();
     if (db) {
       try {
+        const seekerSnap = await getDoc(doc(db, 'profiles', seekerId));
+        if (seekerSnap.exists()) {
+          const seekerData = seekerSnap.data() || {};
+          if (isRoleRestricted(seekerData, 'seeker')) {
+            pendingRequests.delete(paymentIntentId);
+            return res.status(403).json({
+              success: false,
+              error: 'Your seeker account is suspended or deleted and cannot create new bookings.'
+            });
+          }
+        }
+      } catch (seekerCheckError) {
+        console.warn('⚠️ Could not verify seeker account status before booking:', seekerCheckError.message);
+      }
+
+      try {
         const healerSnap = await getDoc(doc(db, 'profiles', healerId));
         if (healerSnap.exists()) {
           const healerData = healerSnap.data() || {};
@@ -159,6 +178,29 @@ const createBooking = async (req, res) => {
       console.warn('⚠️ Firebase not initialized, skipping duplicate check');
     }
 
+    // Verify Stripe PaymentIntent status when Stripe is configured (prevents forged paid bookings)
+    const stripe = getStripe();
+    let verifiedPaymentStatus = paymentStatus || 'succeeded';
+    if (stripe && !String(paymentIntentId).startsWith('free_')) {
+      try {
+        const pi = await stripe.paymentIntents.retrieve(paymentIntentId);
+        if (!pi || pi.status !== 'succeeded') {
+          pendingRequests.delete(paymentIntentId);
+          return res.status(402).json({
+            success: false,
+            error: `Payment has not succeeded (status: ${pi?.status || 'unknown'}).`,
+          });
+        }
+        verifiedPaymentStatus = pi.status;
+      } catch (stripeErr) {
+        pendingRequests.delete(paymentIntentId);
+        return res.status(402).json({
+          success: false,
+          error: 'Unable to verify Stripe payment intent.',
+        });
+      }
+    }
+
     // Create booking data with new status structure
     const bookingData = {
       bookingType: req.body.bookingType || 'session',
@@ -176,7 +218,7 @@ const createBooking = async (req, res) => {
       format: format || 'Remote',
       modality: modality || 'Healing',
       paymentIntentId,
-      paymentStatus: paymentStatus || 'succeeded',
+      paymentStatus: verifiedPaymentStatus,
       sessionDate: sessionDate || null,
       sessionTime: sessionTime || null,
       // New status structure with individual flags
@@ -193,21 +235,26 @@ const createBooking = async (req, res) => {
 
     // Save booking to Firestore
     let bookingId = null;
+    let bookingRef = null;
     if (db) {
       try {
-        const bookingRef = await addDoc(collection(db, 'bookings'), bookingData);
+        bookingRef = await addDoc(collection(db, 'bookings'), bookingData);
         bookingId = bookingRef.id;
         console.log('✅ Booking saved to Firestore with ID:', bookingId);
       } catch (firestoreError) {
         console.error('❌ Error saving booking to Firestore:', firestoreError);
-        // Fallback to generating a temporary ID
-        bookingId = `booking_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-        console.log('⚠️ Using temporary booking ID:', bookingId);
+        pendingRequests.delete(paymentIntentId);
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to persist booking record. Please contact support.',
+        });
       }
     } else {
-      // Fallback if Firebase is not initialized
-      bookingId = `booking_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-      console.log('⚠️ Firebase not initialized, using temporary booking ID:', bookingId);
+      pendingRequests.delete(paymentIntentId);
+      return res.status(503).json({
+        success: false,
+        error: 'Database not initialized',
+      });
     }
 
     // Send emails and update status
@@ -229,13 +276,15 @@ const createBooking = async (req, res) => {
           modality: modality || 'Healing'
         };
 
-        const fromAddress = process.env.EMAIL_FROM || (process.env.EMAIL_USER ? `"Ultra Healers" <${process.env.EMAIL_USER}>` : undefined);
+        const fromEmail = process.env.EMAIL_USER;
+        const fromAddress = fromEmail ? `"UltraHealers" <${fromEmail}>` : process.env.EMAIL_FROM;
 
-        // Email to healer
+        // Email to healer (LESSON-002: strict EMAIL_USER alignment, replyTo, no subject emojis)
         await emailTransporter.sendMail({
           from: fromAddress,
+          replyTo: fromEmail || undefined,
           to: healerEmail,
-          subject: `🎉 Booking Confirmed: ${emailData.seekerName} booked "${emailData.listingTitle}"`,
+          subject: `Booking Confirmed: ${emailData.seekerName} booked "${emailData.listingTitle}"`,
           html: generateHealerEmail(emailData),
           text: generateHealerText(emailData)
         });
@@ -245,17 +294,25 @@ const createBooking = async (req, res) => {
         // Email to seeker
         await emailTransporter.sendMail({
           from: fromAddress,
+          replyTo: fromEmail || undefined,
           to: seekerEmail,
-          subject: `✅ Booking Confirmed with ${emailData.healerName} for "${emailData.listingTitle}"`,
+          subject: `Booking Confirmed with ${emailData.healerName} for "${emailData.listingTitle}"`,
           html: generateSeekerEmail(emailData),
           text: generateSeekerText(emailData)
         });
 
         console.log(`✅ Seeker email sent to ${seekerEmail}`);
 
-        // Update status flags after successful email sending
+        // Update status flags in memory AND persist to Firestore
         bookingData.status['invite-email-to-healer'] = true;
         bookingData.status['invite-email-to-seeker'] = true;
+        if (bookingRef) {
+          await updateDoc(bookingRef, {
+            'status.invite-email-to-healer': true,
+            'status.invite-email-to-seeker': true,
+            updatedAt: new Date().toISOString(),
+          });
+        }
 
         console.log('✅ All emails sent successfully and status updated');
       } catch (emailError) {

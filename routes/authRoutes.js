@@ -4,16 +4,82 @@ const { doc, getDoc } = require('firebase/firestore');
 const { initAdmin } = require('../config/firebaseAdmin');
 const { getDatabase } = require('../config/database');
 const { createToken, consumeToken } = require('../utils/ssoStore');
+const { getProfileRoles } = require('../utils/profileRoles');
 
 // Initialize Firebase Admin lazily
 const getAdmin = () => initAdmin();
+
+// Simple per-IP rate limiter for admin password reset checks (mitigates email enumeration)
+const RESET_CHECK_WINDOW_MS = 15 * 60 * 1000;
+const RESET_CHECK_MAX_REQUESTS = 10;
+const resetCheckAttempts = new Map();
+
+const checkResetRateLimit = (req, res, next) => {
+  const ip = req.ip || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown';
+  const now = Date.now();
+  const entry = resetCheckAttempts.get(ip);
+  if (!entry || now > entry.resetAt) {
+    resetCheckAttempts.set(ip, { count: 1, resetAt: now + RESET_CHECK_WINDOW_MS });
+    return next();
+  }
+  if (entry.count >= RESET_CHECK_MAX_REQUESTS) {
+    return res.status(429).json({
+      success: false,
+      allowed: false,
+      error: 'Too many password reset attempts. Please try again later.',
+    });
+  }
+  entry.count += 1;
+  return next();
+};
+
+const isRoleRestrictedOnProfile = (data, role) => {
+  if (!data) return false;
+  const roleStatus = data[`${role}_status`];
+  const roleSuspended = data[`${role}_suspended`];
+  const roleDeleted = data[`${role}_deleted`];
+  if (roleStatus !== undefined || roleSuspended !== undefined || roleDeleted !== undefined) {
+    const normalized = String(roleStatus || '').toLowerCase();
+    return (
+      roleDeleted === true ||
+      roleSuspended === true ||
+      ['deleted', 'suspended', 'blocked', 'inactive'].includes(normalized)
+    );
+  }
+  const explicit = String(data.status || data.account_status || '').toLowerCase();
+  return (
+    data.is_deleted === true ||
+    data.deleted === true ||
+    data.is_suspended === true ||
+    data.suspended === true ||
+    data.disabled === true ||
+    data.is_disabled === true ||
+    ['deleted', 'suspended', 'blocked', 'inactive'].includes(explicit)
+  );
+};
+
+const isAccountFullyRestricted = async (uid) => {
+  try {
+    const db = getDatabase();
+    if (!db || !uid) return false;
+    const snap = await getDoc(doc(db, 'profiles', uid));
+    if (!snap.exists()) return true;
+    const data = snap.data() || {};
+    const roles = getProfileRoles(data);
+    if (roles.length === 0) return isRoleRestrictedOnProfile(data, 'seeker');
+    return roles.every((r) => isRoleRestrictedOnProfile(data, r));
+  } catch (err) {
+    console.warn('⚠️ Failed to check account restriction for SSO:', err?.message || err);
+    return false;
+  }
+};
 
 // POST /api/auth/admin/check-reset
 // Body: { email: string }
 // Verifies whether an email belongs to an authorized admin (via Firebase Auth custom claims,
 // ADMIN_EMAILS env allowlist, or Firestore settings/app_config admin email) before allowing
 // a password reset from the Admin Console.
-router.post('/auth/admin/check-reset', async (req, res) => {
+router.post('/auth/admin/check-reset', checkResetRateLimit, async (req, res) => {
   try {
     const rawEmail = req.body?.email;
     const normalizedEmail = typeof rawEmail === 'string' ? rawEmail.trim().toLowerCase() : '';
@@ -88,7 +154,10 @@ router.post('/auth/sso/init', async (req, res) => {
     }
 
     const admin = getAdmin();
-    const decoded = await admin.auth().verifyIdToken(idToken);
+    const decoded = await admin.auth().verifyIdToken(idToken, true);
+    if (await isAccountFullyRestricted(decoded.uid)) {
+      return res.status(403).json({ success: false, error: 'Account is suspended or deleted' });
+    }
     const code = createToken(decoded.uid, 60_000); // 60s TTL
     return res.json({ success: true, code, expiresIn: 60 });
   } catch (error) {
@@ -110,6 +179,10 @@ router.post('/auth/sso/exchange', async (req, res) => {
     const uid = consumeToken(code);
     if (!uid) {
       return res.status(400).json({ success: false, error: 'Invalid or expired code' });
+    }
+
+    if (await isAccountFullyRestricted(uid)) {
+      return res.status(403).json({ success: false, error: 'Account is suspended or deleted' });
     }
 
     const admin = getAdmin();

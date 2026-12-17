@@ -1,6 +1,12 @@
 const { getStripe } = require('../config/stripe');
 const { getHealerStripeAccount } = require('../utils/stripeConnect');
 
+const isOwnerOrAdmin = (req, targetId) => {
+  if (!req.authUser) return false;
+  if (req.authUser.claims?.admin === true || req.authUser.claims?.super_admin === true) return true;
+  return String(req.authUser.uid) === String(targetId);
+};
+
 // GET /api/payouts/balance/:healerId
 const getHealerBalance = async (req, res) => {
   try {
@@ -12,6 +18,9 @@ const getHealerBalance = async (req, res) => {
     const { healerId } = req.params;
     if (!healerId) {
       return res.status(400).json({ success: false, error: 'Healer ID is required' });
+    }
+    if (!isOwnerOrAdmin(req, healerId)) {
+      return res.status(403).json({ success: false, error: 'Forbidden: you can only access your own payout balance.' });
     }
 
     const accountId = await getHealerStripeAccount(healerId);
@@ -58,6 +67,12 @@ const createPayout = async (req, res) => {
     }
 
     const { healerId, amountCents, currency = 'usd' } = req.body || {};
+    if (!healerId) {
+      return res.status(400).json({ success: false, error: 'Healer ID is required' });
+    }
+    if (!isOwnerOrAdmin(req, healerId)) {
+      return res.status(403).json({ success: false, error: 'Forbidden: you can only create payouts for your own account.' });
+    }
     if (!healerId) {
       return res.status(400).json({ success: false, error: 'Healer ID is required' });
     }

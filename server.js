@@ -108,21 +108,31 @@ const isLocalhostOrigin = (o) => {
   );
 };
 
-app.use(cors({
+const isDeployedProduction =
+  process.env.NODE_ENV === 'production' &&
+  Boolean(
+    process.env.KOYEB_APP_NAME ||
+    process.env.KOYEB_SERVICE_NAME ||
+    process.env.RENDER ||
+    process.env.VERCEL ||
+    process.env.ALLOW_LOCALHOST_CORS === 'false'
+  );
+
+const corsOptions = {
   origin: function (origin, callback) {
-    // Allow requests with no origin (like mobile apps or curl requests)
+    // Allow requests with no origin (like mobile apps or server-to-server)
     if (!origin) {
       callback(null, true);
       return;
     }
 
-    // Always allow localhost origins for local development (even if NODE_ENV=production)
-    if (isLocalhostOrigin(origin)) {
+    // Allow localhost/LAN origins for local development (blocked on deployed cloud production)
+    if (!isDeployedProduction && isLocalhostOrigin(origin)) {
       callback(null, true);
       return;
     }
 
-    // In production, check against allowed origins
+    // Check against configured allowed origins
     if (allowedOrigins.includes(origin)) {
       callback(null, true);
     } else {
@@ -130,10 +140,12 @@ app.use(cors({
     }
   },
   credentials: true
-}));
+};
 
-// Explicitly enable CORS preflight across all routes (fixes 405 on OPTIONS in prod)
-app.options('*', cors());
+app.use(cors(corsOptions));
+
+// Explicitly enable CORS preflight using the same origin policy
+app.options('*', cors(corsOptions));
 
 // Health check
 app.get('/health', (req, res) => {
@@ -186,6 +198,7 @@ app.use('/api/moderation', redFlagRoutes);
 app.use('/api/feedback', feedbackRoutes);
 initializeCampaignScheduler();
 const { collectAnalyticsEvent, getAnalyticsStats, resetAnalyticsTrackers } = require('./controllers/analyticsController');
+const { requireAdmin } = require('./middleware/requireAdmin');
 
 // Direct Analytics Collector Endpoints (Top-level matching for all URL path variants)
 app.post('/api/v1/analytics/collect', collectAnalyticsEvent);
@@ -195,28 +208,34 @@ app.post('/v1/analytics/collect', collectAnalyticsEvent);
 app.post('/analytics/collect', collectAnalyticsEvent);
 app.post('/collect', collectAnalyticsEvent);
 
-// Direct Analytics Reset Endpoints
-app.post('/api/v1/analytics/reset', resetAnalyticsTrackers);
-app.post('/api/admin/analytics/reset', resetAnalyticsTrackers);
-app.post('/api/analytics/reset', resetAnalyticsTrackers);
-app.post('/v1/analytics/reset', resetAnalyticsTrackers);
+// Direct Analytics Reset Endpoints (admin only)
+app.post('/api/v1/analytics/reset', requireAdmin, resetAnalyticsTrackers);
+app.post('/api/admin/analytics/reset', requireAdmin, resetAnalyticsTrackers);
+app.post('/api/analytics/reset', requireAdmin, resetAnalyticsTrackers);
+app.post('/v1/analytics/reset', requireAdmin, resetAnalyticsTrackers);
 
-// Direct Analytics Stats Endpoints (Top-level matching for all URL path variants)
-app.get('/api/v1/analytics/stats', getAnalyticsStats);
-app.get('/api/admin/analytics/stats', getAnalyticsStats);
-app.get('/api/admin/reports/analytics', getAnalyticsStats);
-app.get('/api/analytics/stats', getAnalyticsStats);
-app.get('/v1/analytics/stats', getAnalyticsStats);
-app.get('/admin/analytics/stats', getAnalyticsStats);
-app.get('/admin/reports/analytics', getAnalyticsStats);
-app.get('/analytics/stats', getAnalyticsStats);
-app.get('/stats', getAnalyticsStats);
+// Direct Analytics Stats Endpoints (admin only)
+app.get('/api/v1/analytics/stats', requireAdmin, getAnalyticsStats);
+app.get('/api/admin/analytics/stats', requireAdmin, getAnalyticsStats);
+app.get('/api/admin/reports/analytics', requireAdmin, getAnalyticsStats);
+app.get('/api/analytics/stats', requireAdmin, getAnalyticsStats);
+app.get('/v1/analytics/stats', requireAdmin, getAnalyticsStats);
+app.get('/admin/analytics/stats', requireAdmin, getAnalyticsStats);
+app.get('/admin/reports/analytics', requireAdmin, getAnalyticsStats);
+app.get('/analytics/stats', requireAdmin, getAnalyticsStats);
+app.get('/stats', requireAdmin, getAnalyticsStats);
 
 app.use('/api', analyticsRoutes);
 app.use('/', analyticsRoutes);
 
 // Error handling middleware
 app.use((error, req, res, next) => {
+  if (error?.type === 'entity.too.large' || error?.status === 413) {
+    return res.status(413).json({
+      success: false,
+      error: 'Payload too large. Please upload a smaller file.',
+    });
+  }
   console.error('Server error:', error);
   res.status(500).json({ 
     success: false, 

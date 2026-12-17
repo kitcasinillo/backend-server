@@ -82,6 +82,7 @@ const buildRetreatBase = (id, data, profileMap) => {
     deletedBy: data.deleted_by || data.deletedBy || null,
     deletedReason: data.deleted_reason || data.deletedReason || null,
     previousStatus: data.previous_status || null,
+    ownerPermanentlyDeleted: data.owner_permanently_deleted === true,
   };
 };
 
@@ -455,6 +456,12 @@ const restoreAdminRetreat = async (req, res) => {
     const existing = retreatSnap.data() || {};
     if (normalizeStatus(existing.status, existing.is_deleted === true) !== 'deleted') {
       return res.status(400).json({ success: false, error: 'Retreat is not deleted' });
+    }
+    if (existing.owner_permanently_deleted === true) {
+      return res.status(400).json({
+        success: false,
+        error: 'Cannot restore this retreat because its owner account was permanently deleted.',
+      });
     }
 
     const prevNormalized = normalizeStatus(existing.previous_status, false);

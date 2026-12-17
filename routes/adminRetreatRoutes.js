@@ -1,4 +1,5 @@
 const express = require('express');
+const { requireAdmin } = require('../middleware/requireAdmin');
 const {
   listAdminRetreats,
   getAdminRetreatById,
@@ -13,14 +14,14 @@ const {
 
 const router = express.Router();
 
-router.get('/retreats', listAdminRetreats);
-router.get('/retreats/:id', getAdminRetreatById);
-router.patch('/retreats/:id/status', updateAdminRetreatStatus);
-router.patch('/retreats/:id/approve', approveAdminRetreat);
-router.patch('/retreats/:id', updateAdminRetreatFields);
-router.post('/retreats/:id/message-all', messageAllRetreatSeekers);
-router.delete('/retreats/:id', deleteAdminRetreat);
-router.patch('/retreats/:id/restore', restoreAdminRetreat);
-router.delete('/retreats/:id/permanent', permanentDeleteAdminRetreat);
+router.get('/retreats', requireAdmin, listAdminRetreats);
+router.get('/retreats/:id', requireAdmin, getAdminRetreatById);
+router.patch('/retreats/:id/status', requireAdmin, updateAdminRetreatStatus);
+router.patch('/retreats/:id/approve', requireAdmin, approveAdminRetreat);
+router.patch('/retreats/:id', requireAdmin, updateAdminRetreatFields);
+router.post('/retreats/:id/message-all', requireAdmin, messageAllRetreatSeekers);
+router.delete('/retreats/:id', requireAdmin, deleteAdminRetreat);
+router.patch('/retreats/:id/restore', requireAdmin, restoreAdminRetreat);
+router.delete('/retreats/:id/permanent', requireAdmin, permanentDeleteAdminRetreat);
 
 module.exports = router;

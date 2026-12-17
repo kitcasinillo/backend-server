@@ -22,6 +22,7 @@ const createPaymentIntent = async (req, res) => {
     const { 
       baseAmount, 
       healerId, 
+      seekerId,
       healerEmail, 
       healerName,
       currency = 'usd', 
@@ -34,6 +35,54 @@ const createPaymentIntent = async (req, res) => {
         success: false, 
         error: 'Invalid base amount' 
       });
+    }
+
+    // Block payment intents for suspended or deleted seekers
+    const effectiveSeekerId = seekerId || metadata?.seekerId;
+    if (effectiveSeekerId) {
+      try {
+        const db = getDatabase();
+        if (db) {
+          const seekerSnap = await getDoc(doc(db, 'profiles', effectiveSeekerId));
+          if (seekerSnap.exists()) {
+            const sd = seekerSnap.data() || {};
+            const hasSeekerScoped =
+              sd.seeker_status !== undefined || sd.seeker_suspended !== undefined || sd.seeker_deleted !== undefined;
+            const ss = String(sd.seeker_status || '').toLowerCase();
+            const st = String(sd.status || sd.account_status || '').toLowerCase();
+            const seekerRestricted = hasSeekerScoped
+              ? (
+                  ss === 'deleted' ||
+                  ss === 'permanently_deleted' ||
+                  ss === 'suspended' ||
+                  ss === 'blocked' ||
+                  ss === 'inactive' ||
+                  sd.seeker_deleted === true ||
+                  sd.seeker_suspended === true
+                )
+              : (
+                  st === 'deleted' ||
+                  st === 'suspended' ||
+                  st === 'blocked' ||
+                  st === 'inactive' ||
+                  sd.is_deleted === true ||
+                  sd.deleted === true ||
+                  sd.is_suspended === true ||
+                  sd.suspended === true ||
+                  sd.disabled === true ||
+                  sd.is_disabled === true
+                );
+            if (seekerRestricted) {
+              return res.status(403).json({
+                success: false,
+                error: 'Your seeker account is suspended or deleted and cannot initiate payments.'
+              });
+            }
+          }
+        }
+      } catch (seekerCheckErr) {
+        console.warn('⚠️ Failed to check seeker status during payment intent:', seekerCheckErr.message);
+      }
     }
 
     // Block payment intents for suspended or deleted healers
@@ -129,8 +178,9 @@ const createPaymentIntent = async (req, res) => {
     };
 
     // Add application fee if healer has Stripe Connect account
+    // Platform retains healerCommission + seekerFee + processingFee (= totalAmount - healerPayout)
     if (healerStripeAccountId) {
-      paymentIntentData.application_fee_amount = breakdown.healerCommission;
+      paymentIntentData.application_fee_amount = Math.max(0, breakdown.totalAmount - breakdown.healerPayout);
       paymentIntentData.transfer_data = {
         destination: healerStripeAccountId,
       };

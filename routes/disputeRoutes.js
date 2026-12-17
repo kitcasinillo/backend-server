@@ -1,10 +1,14 @@
 const express = require('express');
+const { requireAdmin } = require('../middleware/requireAdmin');
+const { requireAuth } = require('../middleware/requireAuth');
 const {
   createDispute,
   getDispute,
   listDisputes,
   addEvidence,
   respond,
+  addMessage,
+  resolveDispute,
   decide,
   notifyEmail,
   deleteDispute
@@ -12,28 +16,34 @@ const {
 
 const router = express.Router();
 
-// Create dispute
-router.post('/disputes', createDispute);
+// Create dispute (authenticated users)
+router.post('/disputes', requireAuth, createDispute);
 
-// List disputes (filterable)
-router.get('/disputes', listDisputes);
+// List disputes (authenticated users/admins)
+router.get('/disputes', requireAuth, listDisputes);
 
-// Get single dispute
-router.get('/disputes/:id', getDispute);
+// Get single dispute (authenticated users/admins)
+router.get('/disputes/:id', requireAuth, getDispute);
 
-// Add evidence
-router.post('/disputes/:id/evidence', addEvidence);
+// Add evidence (authenticated users)
+router.post('/disputes/:id/evidence', requireAuth, addEvidence);
 
-// Healer respond
-router.post('/disputes/:id/respond', respond);
+// Healer respond (authenticated users)
+router.post('/disputes/:id/respond', requireAuth, respond);
 
-// Moderator decision
-router.post('/disputes/:id/decision', decide);
+// Append message to dispute timeline (seeker, healer, or admin)
+router.post('/disputes/:id/messages', requireAuth, addMessage);
 
-// Trigger email notification webhook
-router.post('/disputes/:id/notify-email', notifyEmail);
+// Mark dispute as resolved (seeker, healer, or admin)
+router.post('/disputes/:id/resolve', requireAuth, resolveDispute);
 
-// Delete dispute
-router.delete('/disputes/:id', deleteDispute);
+// Moderator decision (admin only)
+router.post('/disputes/:id/decision', requireAdmin, decide);
+
+// Trigger email notification webhook (authenticated users/admins)
+router.post('/disputes/:id/notify-email', requireAuth, notifyEmail);
+
+// Delete dispute (admin only)
+router.delete('/disputes/:id', requireAdmin, deleteDispute);
 
 module.exports = router;
