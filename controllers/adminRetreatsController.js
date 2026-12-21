@@ -201,8 +201,19 @@ const listAdminRetreats = async (req, res) => {
         if (location && !String(item.location || '').toLowerCase().includes(location)) return false;
         if (priceMin !== undefined && item.price < priceMin) return false;
         if (priceMax !== undefined && item.price > priceMax) return false;
-        if (startDateFrom && item.startDate && new Date(item.startDate) < new Date(startDateFrom)) return false;
-        if (startDateTo && item.startDate && new Date(item.startDate) > new Date(startDateTo)) return false;
+        if (startDateFrom || startDateTo) {
+          if (!item.startDate) return false;
+          const itemStart = new Date(item.startDate);
+          if (Number.isNaN(itemStart.getTime())) return false;
+          if (startDateFrom) {
+            const fromDate = new Date(String(startDateFrom).includes('T') ? startDateFrom : `${startDateFrom}T00:00:00.000Z`);
+            if (!Number.isNaN(fromDate.getTime()) && itemStart < fromDate) return false;
+          }
+          if (startDateTo) {
+            const toDate = new Date(String(startDateTo).includes('T') ? startDateTo : `${startDateTo}T23:59:59.999Z`);
+            if (!Number.isNaN(toDate.getTime()) && itemStart > toDate) return false;
+          }
+        }
         return true;
       })
       .sort((a, b) => String(a.startDate || '').localeCompare(String(b.startDate || '')));

@@ -2,6 +2,25 @@ const { collection, getDocs, query, orderBy, where } = require('firebase/firesto
 const { getDatabase } = require('../config/database');
 const { calculateCommissionBreakdown } = require('../utils/commissionCalculator');
 
+const toIsoDateString = (val) => {
+  if (!val) return null;
+  if (typeof val === 'string') return val;
+  if (val instanceof Date) return Number.isNaN(val.getTime()) ? null : val.toISOString();
+  if (typeof val?.toDate === 'function') {
+    const d = val.toDate();
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  if (typeof val?.seconds === 'number') {
+    return new Date(val.seconds * 1000).toISOString();
+  }
+  return null;
+};
+
+const toDateKey = (val, fallback = 'N/A') => {
+  const iso = toIsoDateString(val);
+  return iso ? iso.split('T')[0] : fallback;
+};
+
 const getRevenueStats = async (req, res) => {
   try {
     const db = getDatabase();
@@ -113,12 +132,14 @@ const getRevenueStats = async (req, res) => {
           }
 
           // Aggregating for chart
-          const dateKey = createdAt.split('T')[0];
-          const existing = chartDataMap.get(dateKey) || { revenue: 0, commission: 0 };
-          chartDataMap.set(dateKey, {
-            revenue: existing.revenue + breakdown.totalAmount,
-            commission: existing.commission + breakdown.platformRevenue
-          });
+          const dateKey = toDateKey(createdAt, '');
+          if (dateKey) {
+            const existing = chartDataMap.get(dateKey) || { revenue: 0, commission: 0 };
+            chartDataMap.set(dateKey, {
+              revenue: existing.revenue + breakdown.totalAmount,
+              commission: existing.commission + breakdown.platformRevenue
+            });
+          }
         }
       }
     });
@@ -127,7 +148,7 @@ const getRevenueStats = async (req, res) => {
     const PREMIUM_PRICE = 120; // Hardcoded as per frontend suggestion
     premiumHealersSnap.docs.forEach(doc => {
       const data = doc.data();
-      const activatedAt = data.premium_activated_at;
+      const activatedAt = toIsoDateString(data.premium_activated_at);
       
       if (activatedAt && activatedAt >= startIso && activatedAt <= endIso) {
         totalPremiumRevenue += PREMIUM_PRICE;
@@ -223,7 +244,7 @@ const getCommissionReport = async (req, res) => {
         return {
           id: doc.id,
           bookingId: doc.id.substring(0, 8).toUpperCase(),
-          date: data.createdAt ? data.createdAt.split('T')[0] : 'N/A',
+          date: toDateKey(data.createdAt, 'N/A'),
           healerName: data.healerName || 'Unknown',
           seekerName: data.seekerName || 'Unknown',
           baseAmount: amount,
@@ -256,11 +277,12 @@ const getPremiumSubscriptions = async (req, res) => {
     
     const subscriptions = premiumHealersSnap.docs.map(doc => {
       const data = doc.data();
+      const fullName = `${data.first_name || ''} ${data.last_name || ''}`.trim();
       return {
         id: doc.id,
-        healerName: data.displayName || data.name || 'Unknown',
+        healerName: fullName || data.display_name || data.displayName || data.name || 'Unknown',
         email: data.email || 'N/A',
-        activatedAt: data.premium_activated_at ? data.premium_activated_at.split('T')[0] : 'N/A',
+        activatedAt: toDateKey(data.premium_activated_at, 'N/A'),
         amountPaid: 120, // Static for now as per system design
         stripeId: 'SUBS_' + doc.id.substring(0, 8),
         status: 'Active'
