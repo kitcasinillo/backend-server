@@ -65,21 +65,27 @@ const normalizeModalities = (mods = []) => {
 
 const isProfileRestricted = (d = {}) => {
   const hasHealerScopedState =
-    d.healer_status !== undefined || d.healer_suspended !== undefined || d.healer_deleted !== undefined;
+    d.healer_status !== undefined ||
+    d.healer_suspended !== undefined ||
+    d.healer_deleted !== undefined ||
+    d.healer_permanently_deleted !== undefined;
   if (hasHealerScopedState) {
     const hs = String(d.healer_status || '').toLowerCase();
     return (
       hs === 'deleted' ||
+      hs === 'permanently_deleted' ||
       hs === 'suspended' ||
       hs === 'blocked' ||
       hs === 'inactive' ||
       d.healer_deleted === true ||
+      d.healer_permanently_deleted === true ||
       d.healer_suspended === true
     );
   }
   const status = String(d.status || d.account_status || '').toLowerCase();
   return (
     status === 'deleted' ||
+    status === 'permanently_deleted' ||
     status === 'suspended' ||
     status === 'blocked' ||
     status === 'inactive' ||
@@ -90,6 +96,11 @@ const isProfileRestricted = (d = {}) => {
     d.disabled === true ||
     d.is_disabled === true
   );
+};
+
+const isHealerOnboardingDone = (d = {}) => {
+  if (d.healer_onboarding_complete === false) return false;
+  return d.healer_onboarding_complete === true || d.onboarding_complete === true;
 };
 
 // POST /api/healers/search
@@ -124,6 +135,9 @@ const searchHealers = async (req, res) => {
           return false;
         }
         if (isProfileRestricted(d)) {
+          return false;
+        }
+        if (!isHealerOnboardingDone(d)) {
           return false;
         }
         if (!isHealerProfileVerified(d)) {
