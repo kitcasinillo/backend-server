@@ -186,16 +186,40 @@ const initializeSettings = async () => {
   }
 };
 
-const sanitizePublicSettings = (raw = {}) => {
+const sanitizePublicSettings = (raw = {}, isAdminCaller = false) => {
   if (!raw || typeof raw !== 'object') return raw;
-  const { admin_bootstrap, ...safe } = raw;
-  return safe;
+  const { admin_bootstrap, admin_email, welcome_emails, ...safe } = raw;
+  if (isAdminCaller) {
+    return { ...safe, ...(admin_email !== undefined ? { admin_email } : {}), ...(welcome_emails !== undefined ? { welcome_emails } : {}) };
+  }
+  const safeWelcomeEmails =
+    welcome_emails && typeof welcome_emails === 'object'
+      ? (({ admin_email: _redacted, ...rest }) => rest)(welcome_emails)
+      : welcome_emails;
+  return {
+    ...safe,
+    ...(safeWelcomeEmails !== undefined ? { welcome_emails: safeWelcomeEmails } : {}),
+  };
+};
+
+const isRequestFromAdmin = async (req) => {
+  try {
+    const authHeader = req?.headers?.authorization || req?.headers?.Authorization || '';
+    const match = typeof authHeader === 'string' ? authHeader.match(/^Bearer\s+(.+)$/i) : null;
+    if (!match) return false;
+    const { initAdmin } = require('../config/firebaseAdmin');
+    const { isAuthorizedAdmin } = require('../middleware/requireAdmin');
+    const decoded = await initAdmin().auth().verifyIdToken(match[1].trim(), true);
+    return await isAuthorizedAdmin(decoded);
+  } catch {
+    return false;
+  }
 };
 
 /**
- * Get all public settings (redacts sensitive admin_bootstrap credentials)
+ * Get all public settings (redacts sensitive admin_bootstrap credentials and admin emails for non-admins)
  */
-const getSettings = async (_req, res) => {
+const getSettings = async (req, res) => {
   try {
     const db = getDatabase();
     if (!db) {
@@ -205,6 +229,7 @@ const getSettings = async (_req, res) => {
       });
     }
 
+    const isAdminCaller = await isRequestFromAdmin(req);
     const settingsRef = doc(db, SETTINGS_COLLECTION, SETTINGS_DOC);
     const settingsSnap = await getDoc(settingsRef);
 
@@ -213,14 +238,14 @@ const getSettings = async (_req, res) => {
       const defaultSettings = await initializeSettings();
       return res.json({
         success: true,
-        data: sanitizePublicSettings(defaultSettings),
+        data: sanitizePublicSettings(defaultSettings, isAdminCaller),
         message: 'Default settings returned'
       });
     }
 
     res.json({
       success: true,
-      data: sanitizePublicSettings(settingsSnap.data())
+      data: sanitizePublicSettings(settingsSnap.data(), isAdminCaller)
     });
   } catch (error) {
     console.error('Error fetching settings:', error);

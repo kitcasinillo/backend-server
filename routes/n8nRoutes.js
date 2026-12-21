@@ -1,11 +1,13 @@
 const express = require('express');
 const { sendEvent, ping } = require('../utils/n8n');
 const NotificationService = require('../utils/notificationService');
+const { requireAuth } = require('../middleware/requireAuth');
+const { requireAdmin } = require('../middleware/requireAdmin');
 
 const router = express.Router();
 
-// Ping n8n configuration
-router.get('/n8n/ping', async (req, res) => {
+// Ping n8n configuration (admin only)
+router.get('/n8n/ping', requireAdmin, async (req, res) => {
   try {
     const result = await ping();
     res.json({ success: true, result });
@@ -14,8 +16,8 @@ router.get('/n8n/ping', async (req, res) => {
   }
 });
 
-// Send custom test event to n8n
-router.post('/n8n/test', async (req, res) => {
+// Send custom test event to n8n (admin only)
+router.post('/n8n/test', requireAdmin, async (req, res) => {
   try {
     const { event = 'test.event', payload = {} } = req.body || {};
     const result = await sendEvent(event, payload, { meta: { source: 'backend:test' } });
@@ -25,12 +27,16 @@ router.post('/n8n/test', async (req, res) => {
   }
 });
 
-// Emit account.signup event (matches requested JSON shape)
-router.post('/n8n/account-signup', async (req, res) => {
+// Emit account.signup event (authenticated user only)
+router.post('/n8n/account-signup', requireAuth, async (req, res) => {
   try {
     const { userId, email, name, role } = req.body || {};
     if (!userId || !email || !name) {
       return res.status(400).json({ success: false, error: 'userId, email, and name are required' });
+    }
+    const isAdmin = req.authUser?.claims?.admin === true || req.authUser?.claims?.super_admin === true;
+    if (!isAdmin && String(req.authUser.uid) !== String(userId)) {
+      return res.status(403).json({ success: false, error: 'Forbidden: userId must match the authenticated user.' });
     }
 
     const notificationService = new NotificationService();
@@ -58,8 +64,8 @@ router.post('/n8n/account-signup', async (req, res) => {
   }
 });
 
-// Emit session.reminder event (matches requested JSON shape)
-router.post('/n8n/session-reminder', async (req, res) => {
+// Emit session.reminder event (authenticated user only)
+router.post('/n8n/session-reminder', requireAuth, async (req, res) => {
   try {
     const { bookingId, seeker, healer, sessionDate, timezone } = req.body || {};
     if (!bookingId || !seeker?.email || !healer?.email || !sessionDate || !timezone) {
@@ -78,8 +84,8 @@ router.post('/n8n/session-reminder', async (req, res) => {
   }
 });
 
-// Emit retreat.booking event (minimal structure only)
-router.post('/n8n/retreat-booking', async (req, res) => {
+// Emit retreat.booking event (authenticated user only)
+router.post('/n8n/retreat-booking', requireAuth, async (req, res) => {
   try {
     const { retreatId, title, seeker, healer, location, dates, price } = req.body || {};
     if (!retreatId || !title || !seeker?.email || !healer?.email || !price?.amount || !price?.currency) {

@@ -81,6 +81,15 @@ const createBooking = async (req, res) => {
       });
     }
 
+    // Ensure authenticated caller matches seekerId (unless admin)
+    const isAdmin = req.authUser?.claims?.admin === true || req.authUser?.claims?.super_admin === true;
+    if (req.authUser && !isAdmin && String(req.authUser.uid) !== String(seekerId)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: you can only create bookings for your own account.'
+      });
+    }
+
     // Validate email fields
     if (!healerEmail || !seekerEmail) {
       return res.status(400).json({
@@ -181,7 +190,39 @@ const createBooking = async (req, res) => {
     // Verify Stripe PaymentIntent status when Stripe is configured (prevents forged paid bookings)
     const stripe = getStripe();
     let verifiedPaymentStatus = paymentStatus || 'succeeded';
-    if (stripe && !String(paymentIntentId).startsWith('free_')) {
+    let verifiedAmount = Number(amount || 0);
+    let verifiedCurrency = currency || 'USD';
+    const isDevTestBypass =
+      process.env.NODE_ENV !== 'production' &&
+      String(paymentIntentId).startsWith('pi_test_bypass_');
+    const isFreeIntent = String(paymentIntentId).startsWith('free_');
+
+    if (isFreeIntent) {
+      // Prevent forged free_ paymentIntentId on paid listings/retreats
+      if (verifiedAmount > 0) {
+        pendingRequests.delete(paymentIntentId);
+        return res.status(402).json({
+          success: false,
+          error: 'Free booking reference cannot be used for a paid booking.',
+        });
+      }
+      if (db && listingId) {
+        const colName = req.body.bookingType === 'retreat' ? 'retreat_listings' : 'listings';
+        const listingSnap = await getDoc(doc(db, colName, listingId)).catch(() => null);
+        if (listingSnap?.exists()) {
+          const listingData = listingSnap.data() || {};
+          const actualPrice = Number(listingData.pricePerPerson ?? listingData.price ?? 0);
+          if (Number.isFinite(actualPrice) && actualPrice > 0) {
+            pendingRequests.delete(paymentIntentId);
+            return res.status(402).json({
+              success: false,
+              error: 'Payment is required for this booking.',
+            });
+          }
+        }
+      }
+      verifiedAmount = 0;
+    } else if (stripe && !isDevTestBypass) {
       try {
         const pi = await stripe.paymentIntents.retrieve(paymentIntentId);
         if (!pi || pi.status !== 'succeeded') {
@@ -191,7 +232,20 @@ const createBooking = async (req, res) => {
             error: `Payment has not succeeded (status: ${pi?.status || 'unknown'}).`,
           });
         }
+        if (pi.metadata?.healerId && String(pi.metadata.healerId) !== String(healerId)) {
+          pendingRequests.delete(paymentIntentId);
+          return res.status(403).json({
+            success: false,
+            error: 'Payment does not match the selected healer.',
+          });
+        }
         verifiedPaymentStatus = pi.status;
+        if (typeof pi.amount === 'number' && pi.amount > 0) {
+          verifiedAmount = pi.amount / 100;
+        }
+        if (pi.currency) {
+          verifiedCurrency = String(pi.currency).toUpperCase();
+        }
       } catch (stripeErr) {
         pendingRequests.delete(paymentIntentId);
         return res.status(402).json({
@@ -212,8 +266,8 @@ const createBooking = async (req, res) => {
       seekerName: seekerName || 'Unknown User',
       healerEmail,
       seekerEmail,
-      amount: amount || 0,
-      currency: currency || 'USD',
+      amount: verifiedAmount,
+      currency: verifiedCurrency,
       sessionLength: sessionLength || '60 min',
       format: format || 'Remote',
       modality: modality || 'Healing',

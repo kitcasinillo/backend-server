@@ -1,10 +1,47 @@
 const { getStripe } = require('../config/stripe');
 const { getHealerStripeAccount, createHealerStripeAccount } = require('../utils/stripeConnect');
 
+const isOwnerOrAdmin = (req, targetId) => {
+  if (!req.authUser) return false;
+  if (req.authUser.claims?.admin === true || req.authUser.claims?.super_admin === true) return true;
+  return String(req.authUser.uid) === String(targetId);
+};
+
+const sanitizeRedirectUrl = (candidate, fallback = 'https://ultrahealers.com/healer/dashboard') => {
+  if (!candidate || typeof candidate !== 'string') return fallback;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return fallback;
+    const host = parsed.hostname.toLowerCase();
+    const envOrigins = String(process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((o) => {
+        try { return new URL(o.trim()).hostname.toLowerCase(); } catch { return ''; }
+      })
+      .filter(Boolean);
+    const isAllowed =
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === 'ultrahealers.com' ||
+      host.endsWith('.ultrahealers.com') ||
+      host.endsWith('.vercel.app') ||
+      envOrigins.includes(host);
+    return isAllowed ? parsed.toString() : fallback;
+  } catch {
+    return fallback;
+  }
+};
+
 // Get healer's Stripe Connect account status
 const getStripeAccount = async (req, res) => {
   try {
     const { healerId } = req.params;
+    if (!isOwnerOrAdmin(req, healerId)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: you can only access your own Stripe account.'
+      });
+    }
     const stripe = getStripe();
     
     if (!stripe) {
@@ -59,6 +96,12 @@ const createStripeAccount = async (req, res) => {
       return res.status(400).json({
         success: false,
         error: 'Healer ID and email are required'
+      });
+    }
+    if (!isOwnerOrAdmin(req, healerId)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: you can only create a Stripe account for yourself.'
       });
     }
 
@@ -119,6 +162,12 @@ const getStripeAccountLink = async (req, res) => {
         error: 'Healer ID is required'
       });
     }
+    if (!isOwnerOrAdmin(req, healerId)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: you can only generate an onboarding link for your own account.'
+      });
+    }
 
     const stripe = getStripe();
     if (!stripe) {
@@ -137,11 +186,13 @@ const getStripeAccountLink = async (req, res) => {
       });
     }
 
-    // Create account link for onboarding
+    // Create account link for onboarding (validate redirect URLs to prevent open redirects)
+    const safeRefreshUrl = sanitizeRedirectUrl(refreshUrl);
+    const safeReturnUrl = sanitizeRedirectUrl(returnUrl);
     const accountLink = await stripe.accountLinks.create({
       account: stripeAccountId,
-      refresh_url: refreshUrl || 'https://ultrahealers.com/healer/dashboard',
-      return_url: returnUrl || 'https://ultrahealers.com/healer/dashboard',
+      refresh_url: safeRefreshUrl,
+      return_url: safeReturnUrl,
       type: 'account_onboarding',
     });
 

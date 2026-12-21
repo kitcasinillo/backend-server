@@ -31,6 +31,67 @@ const UNSUBSCRIBE_SECRET =
   process.env.JWT_SECRET ||
   'ultrahealers-unsubscribe-secret-v1';
 
+if (process.env.NODE_ENV === 'production' && !process.env.EMAIL_UNSUBSCRIBE_SECRET) {
+  console.warn('⚠️ EMAIL_UNSUBSCRIBE_SECRET is not set in production; using fallback secret.');
+}
+
+const extractBareEmail = (value = '') => {
+  const str = String(value || '').trim();
+  const angleMatch = str.match(/<([^>]+)>/);
+  const candidate = (angleMatch ? angleMatch[1] : str).trim();
+  return candidate.includes('@') ? candidate : '';
+};
+
+const resolveSenderFromAddress = (rawDisplayName, fallbackEmail = '') => {
+  const displayName = String(rawDisplayName || 'UltraHealers Team').replace(/["\r\n]/g, '').trim() || 'UltraHealers Team';
+  const envFromEmail = extractBareEmail(process.env.EMAIL_FROM);
+  const envUserEmail = extractBareEmail(process.env.EMAIL_USER);
+  // Prefer EMAIL_FROM when using a custom transactional SMTP host (where EMAIL_USER may be "resend"/"apikey")
+  const senderEmail = process.env.EMAIL_HOST
+    ? (envFromEmail || envUserEmail || extractBareEmail(fallbackEmail))
+    : (envUserEmail || envFromEmail || extractBareEmail(fallbackEmail));
+  return senderEmail ? `"${displayName}" <${senderEmail}>` : (process.env.EMAIL_FROM || fallbackEmail);
+};
+
+const isTransientSmtpError = (err) => {
+  const code = String(err?.code || '').toUpperCase();
+  const responseCode = Number(err?.responseCode || 0);
+  if ([421, 450, 451, 452].includes(responseCode)) return true;
+  if (['ETIMEDOUT', 'ECONNRESET', 'ESOCKET', 'ECONNECTION'].includes(code)) return true;
+  return false;
+};
+
+const sendMailWithRetry = async (transporter, mailOptions, maxAttempts = 2) => {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await transporter.sendMail(mailOptions);
+    } catch (err) {
+      if (attempt < maxAttempts && isTransientSmtpError(err)) {
+        await new Promise((r) => setTimeout(r, 1500 * attempt));
+        continue;
+      }
+      throw err;
+    }
+  }
+};
+
+const htmlToPlainText = (html = '') =>
+  String(html)
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const sanitizeEmailSubject = (subject, fallback = 'Update from UltraHealers') =>
+  String(subject || '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\p{Extended_Pictographic}/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim() || fallback;
+
 const TRANSPARENT_GIF = Buffer.from(
   'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
   'base64'
@@ -429,7 +490,23 @@ const personalizeHtml = (html, recipient, unsubscribeUrl, trackingPixelUrl, prev
     ${trackingPixelUrl ? `<img src="${trackingPixelUrl}" alt="" width="1" height="1" style="display:none;width:1px;height:1px;" />` : ''}
   `;
 
-  return `${preheader}${body}${footer}`;
+  const combined = `${preheader}${body}${footer}`;
+  // Wrap fragments in a full responsive HTML document to improve spam score and email-client rendering
+  if (/^\s*(<!doctype|<html\b)/i.test(body)) {
+    return combined;
+  }
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+</head>
+<body style="margin:0;padding:0;background-color:#ffffff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#111827;">
+  <div style="max-width:600px;margin:0 auto;padding:24px 16px;">
+    ${combined}
+  </div>
+</body>
+</html>`;
 };
 
 const mapCampaignDoc = (docSnap) => {
@@ -825,13 +902,18 @@ const dispatchCampaign = async (db, campaignId, reqBaseUrl = '') => {
 
     const adminAppUrl = (process.env.ADMIN_CONSOLE_URL || process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/$/, '');
     const apiBaseUrl = (process.env.BACKEND_PUBLIC_URL || reqBaseUrl || '').replace(/\/$/, '');
+    if (process.env.NODE_ENV === 'production') {
+      if (!process.env.ADMIN_CONSOLE_URL && !process.env.FRONTEND_URL) {
+        console.warn('⚠️ ADMIN_CONSOLE_URL is not set; campaign unsubscribe links will fall back to localhost.');
+      }
+      if (!apiBaseUrl) {
+        console.warn('⚠️ BACKEND_PUBLIC_URL is not set; scheduled campaigns will skip open tracking and one-click unsubscribe API.');
+      }
+    }
 
-    // Strict sender alignment per LESSON-002 (sanitize header injection chars)
-    const senderDisplayName = String(campaign.fromName || 'UltraHealers Team').replace(/["\r\n]/g, '').trim() || 'UltraHealers Team';
-    const fromAddress = process.env.EMAIL_USER
-      ? `"${senderDisplayName}" <${process.env.EMAIL_USER}>`
-      : (process.env.EMAIL_FROM || campaign.fromEmail);
-    const replyTo = campaign.fromEmail || process.env.EMAIL_USER || undefined;
+    // Strict sender alignment per LESSON-002 (supports both Gmail SMTP and custom-domain transactional SMTP)
+    const fromAddress = resolveSenderFromAddress(campaign.fromName, campaign.fromEmail);
+    const replyTo = campaign.fromEmail || extractBareEmail(process.env.EMAIL_FROM) || extractBareEmail(process.env.EMAIL_USER) || undefined;
 
   let sent = 0;
   let bounced = 0;
@@ -845,9 +927,13 @@ const dispatchCampaign = async (db, campaignId, reqBaseUrl = '') => {
     },
   ];
 
-  // Send in small sequential batches to avoid SMTP rate limits
+  // Send in small sequential batches with a short pause between batches to avoid SMTP rate limits
   const BATCH_SIZE = 5;
+  const BATCH_DELAY_MS = 300;
   for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
+    if (i > 0) {
+      await new Promise((r) => setTimeout(r, BATCH_DELAY_MS));
+    }
     const batch = recipients.slice(i, i + BATCH_SIZE);
     await Promise.all(
       batch.map(async (recipient) => {
@@ -873,25 +959,13 @@ const dispatchCampaign = async (db, campaignId, reqBaseUrl = '') => {
             trackingPixelUrl,
             campaign.previewText || ''
           );
-          const plainText = html
-            .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-            .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-            .replace(/<[^>]+>/g, ' ')
-            .replace(/&nbsp;/gi, ' ')
-            .replace(/&amp;/gi, '&')
-            .replace(/\s+/g, ' ')
-            .trim();
+          const plainText = htmlToPlainText(html);
           // LESSON-002: strip subject emojis & header line breaks
-          const resolvedSubject = personalizeText(
-            campaign.subject || campaign.title || 'Update from UltraHealers',
-            recipient
-          )
-            .replace(/[\r\n]+/g, ' ')
-            .replace(/\p{Extended_Pictographic}/gu, '')
-            .replace(/\s+/g, ' ')
-            .trim() || 'Update from UltraHealers';
+          const resolvedSubject = sanitizeEmailSubject(
+            personalizeText(campaign.subject || campaign.title || 'Update from UltraHealers', recipient)
+          );
 
-          await transporter.sendMail({
+          await sendMailWithRetry(transporter, {
             from: fromAddress,
             replyTo,
             to: recipient.email,
@@ -985,12 +1059,11 @@ const sendCampaignTestEmail = async (req, res) => {
     }
 
     const campaign = snap.data() || {};
-    const senderDisplayName = campaign.fromName || 'UltraHealers Team';
-    const fromAddress = process.env.EMAIL_USER
-      ? `"${senderDisplayName}" <${process.env.EMAIL_USER}>`
-      : (process.env.EMAIL_FROM || campaign.fromEmail);
-    const replyTo = campaign.fromEmail || process.env.EMAIL_USER || undefined;
+    const fromAddress = resolveSenderFromAddress(campaign.fromName, campaign.fromEmail);
+    const replyTo = campaign.fromEmail || extractBareEmail(process.env.EMAIL_FROM) || extractBareEmail(process.env.EMAIL_USER) || undefined;
 
+    const reqBaseUrl = `${req.protocol}://${req.get('host')}`;
+    const apiBaseUrl = (process.env.BACKEND_PUBLIC_URL || reqBaseUrl || '').replace(/\/$/, '');
     const adminAppUrl = (process.env.ADMIN_CONSOLE_URL || process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/$/, '');
     const token = signUnsubscribeToken({
       email: targetEmail,
@@ -999,6 +1072,9 @@ const sendCampaignTestEmail = async (req, res) => {
       sourceCampaign: campaign.title || 'Test Campaign',
     });
     const unsubscribeUrl = `${adminAppUrl}/unsubscribe?token=${encodeURIComponent(token)}`;
+    const oneClickUnsubUrl = apiBaseUrl
+      ? `${apiBaseUrl}/api/campaigns/unsubscribe?token=${encodeURIComponent(token)}`
+      : unsubscribeUrl;
 
     const testRecipient = { email: targetEmail, name: 'Test Recipient', firstName: 'Test' };
     const html = personalizeHtml(
@@ -1008,17 +1084,23 @@ const sendCampaignTestEmail = async (req, res) => {
       '',
       campaign.previewText || ''
     );
-    const resolvedSubject = personalizeText(
-      campaign.subject || campaign.title || 'Campaign Preview',
-      testRecipient
+    const plainText = htmlToPlainText(html);
+    const resolvedSubject = sanitizeEmailSubject(
+      personalizeText(campaign.subject || campaign.title || 'Campaign Preview', testRecipient),
+      'Campaign Preview'
     );
 
-    await transporter.sendMail({
+    await sendMailWithRetry(transporter, {
       from: fromAddress,
       replyTo,
       to: targetEmail,
       subject: `[TEST] ${resolvedSubject}`,
+      text: `${plainText}\n\nUnsubscribe: ${unsubscribeUrl}`,
       html,
+      headers: {
+        'List-Unsubscribe': `<${oneClickUnsubUrl}>`,
+        'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+      },
     });
 
     return res.json({ success: true, sentTo: targetEmail });

@@ -28,7 +28,6 @@ const getConfigAdminEmails = async () => {
     const data = snap.data() || {};
     const emails = [
       data?.admin_bootstrap?.email,
-      data?.welcome_emails?.admin_email,
     ]
       .filter((e) => typeof e === 'string' && e.trim())
       .map((e) => e.trim().toLowerCase());

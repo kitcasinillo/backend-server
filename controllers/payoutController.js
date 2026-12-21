@@ -131,6 +131,9 @@ const listPayouts = async (req, res) => {
     if (!healerId) {
       return res.status(400).json({ success: false, error: 'Healer ID is required' });
     }
+    if (!isOwnerOrAdmin(req, healerId)) {
+      return res.status(403).json({ success: false, error: 'Forbidden: you can only access your own payout history.' });
+    }
 
     const accountId = await getHealerStripeAccount(healerId);
     if (!accountId) {
