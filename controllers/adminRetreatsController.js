@@ -385,7 +385,7 @@ const deleteAdminRetreat = async (req, res) => {
 
     const { id } = req.params;
     const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : null;
-    const deletedBy = typeof req.body?.deletedBy === 'string' ? req.body.deletedBy.trim() : null;
+    const deletedBy = req.adminUser?.email || req.adminUser?.uid || (typeof req.body?.deletedBy === 'string' ? req.body.deletedBy.trim() : null);
 
     const retreatRef = doc(db, RETREAT_LISTINGS_COLLECTION, id);
     const retreatSnap = await getDoc(retreatRef);
@@ -445,7 +445,7 @@ const restoreAdminRetreat = async (req, res) => {
     if (!db) return res.status(500).json({ success: false, error: 'Database not initialized' });
 
     const { id } = req.params;
-    const restoredBy = typeof req.body?.restoredBy === 'string' ? req.body.restoredBy.trim() : null;
+    const restoredBy = req.adminUser?.email || req.adminUser?.uid || (typeof req.body?.restoredBy === 'string' ? req.body.restoredBy.trim() : null);
 
     const retreatRef = doc(db, RETREAT_LISTINGS_COLLECTION, id);
     const retreatSnap = await getDoc(retreatRef);

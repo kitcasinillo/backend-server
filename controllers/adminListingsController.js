@@ -277,7 +277,7 @@ const deleteAdminListing = async (req, res) => {
     const { id } = req.params;
     const source = String(req.query.source || req.body?.source || 'session').trim() === 'retreat' ? 'retreat' : 'session';
     const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : null;
-    const deletedBy = typeof req.body?.deletedBy === 'string' ? req.body.deletedBy.trim() : null;
+    const deletedBy = req.adminUser?.email || req.adminUser?.uid || (typeof req.body?.deletedBy === 'string' ? req.body.deletedBy.trim() : null);
 
     const listingRef = doc(db, getListingCollection(source), id);
     const listingSnap = await getDoc(listingRef);
@@ -340,7 +340,7 @@ const restoreAdminListing = async (req, res) => {
 
     const { id } = req.params;
     const source = String(req.query.source || req.body?.source || 'session').trim() === 'retreat' ? 'retreat' : 'session';
-    const restoredBy = typeof req.body?.restoredBy === 'string' ? req.body.restoredBy.trim() : null;
+    const restoredBy = req.adminUser?.email || req.adminUser?.uid || (typeof req.body?.restoredBy === 'string' ? req.body.restoredBy.trim() : null);
 
     const listingRef = doc(db, getListingCollection(source), id);
     const listingSnap = await getDoc(listingRef);
