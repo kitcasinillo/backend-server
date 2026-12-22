@@ -310,6 +310,7 @@ const deleteAdminListing = async (req, res) => {
       is_deleted: true,
       deleted_at: nowIso,
       deleted_by: deletedBy || null,
+      deleted_by_role: 'admin',
       deleted_reason: reason || null,
       updated_at: nowIso,
       updatedAt: nowIso,
@@ -324,6 +325,7 @@ const deleteAdminListing = async (req, res) => {
         previousStatus: currentStatus,
         deletedAt: nowIso,
         deletedBy: deletedBy || null,
+        deletedByRole: 'admin',
         deletedReason: reason || null,
       },
     });
@@ -360,7 +362,43 @@ const restoreAdminListing = async (req, res) => {
     }
 
     const prevRaw = String(existing.previous_status || '').toLowerCase().trim();
-    const restoredRawStatus = ['active', 'pending', 'rejected', 'hidden'].includes(prevRaw) ? prevRaw : 'hidden';
+    let restoredRawStatus = ['active', 'pending', 'rejected', 'hidden'].includes(prevRaw) ? prevRaw : 'hidden';
+    let restoredAsHiddenDueToLimit = false;
+
+    // Safe restore for free accounts: avoid pushing a free healer over their active listing limit
+    if (source === 'session' && restoredRawStatus === 'active') {
+      const healerId = existing.healerId || existing.hostId || existing.userId || existing.ownerId || null;
+      if (healerId) {
+        try {
+          const [profileSnap, settingsSnap, activeListingsSnap] = await Promise.all([
+            getDoc(doc(db, PROFILES_COLLECTION, healerId)),
+            getDoc(doc(db, 'settings', 'app_config')),
+            getDocs(
+              query(
+                collection(db, LISTINGS_COLLECTION),
+                where('healerId', '==', healerId),
+                where('status', '==', 'active')
+              )
+            ),
+          ]);
+          const profileData = profileSnap.exists() ? (profileSnap.data() || {}) : {};
+          const isPremium = profileData.subscription_type === 'premium' || profileData.is_premium === true;
+          if (!isPremium) {
+            const settingsData = settingsSnap.exists() ? (settingsSnap.data() || {}) : {};
+            const freeLimitRaw = Number(settingsData.listing_limit_free);
+            const freeLimit = Number.isFinite(freeLimitRaw) && freeLimitRaw > 0 ? freeLimitRaw : 5;
+            const currentActiveCount = (activeListingsSnap.docs || []).filter((d) => d.id !== id).length;
+            if (currentActiveCount >= freeLimit) {
+              restoredRawStatus = 'hidden';
+              restoredAsHiddenDueToLimit = true;
+            }
+          }
+        } catch (limitErr) {
+          console.warn('⚠️ Could not verify healer listing limit during restore:', limitErr?.message || limitErr);
+        }
+      }
+    }
+
     const restoredStatus = normalizeStatus(restoredRawStatus, false);
     const nowIso = new Date().toISOString();
 
@@ -369,6 +407,7 @@ const restoreAdminListing = async (req, res) => {
       is_deleted: false,
       deleted_at: null,
       deleted_by: null,
+      deleted_by_role: null,
       deleted_reason: null,
       previous_status: null,
       restored_at: nowIso,
@@ -383,6 +422,7 @@ const restoreAdminListing = async (req, res) => {
         id,
         source,
         status: restoredStatus,
+        restoredAsHiddenDueToLimit,
         restoredAt: nowIso,
         restoredBy: restoredBy || null,
       },

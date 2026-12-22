@@ -39,7 +39,11 @@ const isActiveOrUnfinishedBooking = (booking = {}) => {
   if (rawStatus && typeof rawStatus === 'object') {
     if (
       rawStatus['booking-marked-as-complete-by-healer'] === true ||
-      rawStatus['booking-marked-as-complete-by-seeker'] === true
+      rawStatus['booking-marked-as-complete-by-seeker'] === true ||
+      rawStatus['booking-cancelled'] === true ||
+      rawStatus['cancelled-by-healer'] === true ||
+      rawStatus['cancelled-by-seeker'] === true ||
+      rawStatus.refunded === true
     ) {
       return false;
     }
