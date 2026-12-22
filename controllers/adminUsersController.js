@@ -232,10 +232,11 @@ const revokeTokensIfAllRolesRestricted = async (uid, mergedProfile) => {
   }
 };
 
-const mapHealerListItem = (profileDoc) => {
+const mapHealerListItem = (profileDoc, earnedFromBookings = 0) => {
   const d = profileDoc.data() || {};
   const subscription = d.subscription_type === 'premium' || d.is_premium === true ? 'Premium' : 'Free';
   const verificationStatus = getHealerVerificationStatus(d);
+  const profileEarned = toNumber(d.total_earned || d.earnings_total || d.totalEarnings || d.total_income, 0);
 
   return {
     id: profileDoc.id,
@@ -247,17 +248,19 @@ const mapHealerListItem = (profileDoc) => {
     verificationStatus,
     verificationSubmittedAt: toIsoOrNull(d.healer_verification_submitted_at || d.verification_submitted_at),
     verificationReason: d.healer_verification_reason || d.verification_reason || null,
-    totalEarned: toNumber(d.total_earned || d.earnings_total || d.totalEarnings || d.total_income, 0),
+    totalEarned: earnedFromBookings > 0 ? earnedFromBookings : profileEarned,
     joinedDate: toIsoOrNull(d.created_at || d.createdAt || d.joined_at) || null,
     avatarUrl: d.profile_picture || d.avatar_url || d.photo_url || '',
     location: d.location || d.city || d.address || '',
+    stripeAccountId: d.stripe_account_id || '',
     rating: toNumber(d.rating, 0),
     reviewCount: toNumber(d.review_count || d.reviews_count || d.total_reviews, 0),
   };
 };
 
-const mapSeekerListItem = (profileDoc, authDisplayName = null) => {
+const mapSeekerListItem = (profileDoc, authDisplayName = null, spentFromBookings = 0) => {
   const d = profileDoc.data() || {};
+  const profileSpent = toNumber(d.total_spent || d.lifetime_spend || d.totalSpent, 0);
 
   return {
     id: profileDoc.id,
@@ -265,7 +268,7 @@ const mapSeekerListItem = (profileDoc, authDisplayName = null) => {
     email: d.email || d.contact_email || '',
     status: userStatusFromProfile(d, 'seeker'),
     verified: isProfileVerified(d),
-    totalSpent: toNumber(d.total_spent || d.lifetime_spend || d.totalSpent, 0),
+    totalSpent: spentFromBookings > 0 ? spentFromBookings : profileSpent,
     joinedDate: toIsoOrNull(d.created_at || d.createdAt || d.joined_at) || null,
     avatarUrl: d.profile_picture || d.avatar_url || d.photo_url || '',
     location: d.location || d.city || d.address || '',
@@ -358,9 +361,76 @@ const matchesSearch = (item, search) => {
   return haystack.some((value) => value.includes(search));
 };
 
+const parseDateBoundary = (value, isEnd = false) => {
+  if (value === undefined || value === null || String(value).trim() === '') {
+    return { valid: true, ms: null };
+  }
+  const parsed = new Date(String(value).trim());
+  if (Number.isNaN(parsed.getTime())) {
+    return { valid: false, ms: null };
+  }
+  if (isEnd) {
+    parsed.setUTCHours(23, 59, 59, 999);
+  } else {
+    parsed.setUTCHours(0, 0, 0, 0);
+  }
+  return { valid: true, ms: parsed.getTime() };
+};
+
+const parseJoinedDateMs = (value) => {
+  if (!value) return null;
+  const ms = new Date(value).getTime();
+  return Number.isNaN(ms) ? null : ms;
+};
+
+const parsePriceParam = (value) => {
+  if (value === undefined || value === null || String(value).trim() === '') {
+    return { valid: true, num: null };
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) {
+    return { valid: false, num: null };
+  }
+  return { valid: true, num };
+};
+
+const aggregateBookingTotalsByRole = async (db, role) => {
+  const totals = new Map();
+  try {
+    const [sessionSnap, retreatSnap] = await Promise.all([
+      getDocs(collection(db, BOOKINGS_COLLECTION)),
+      getDocs(collection(db, RETREAT_BOOKINGS_COLLECTION)),
+    ]);
+
+    for (const snap of [sessionSnap, retreatSnap]) {
+      for (const bookingDoc of snap.docs || []) {
+        const d = bookingDoc.data() || {};
+        const status = summarizeBookingStatus(d.status);
+        if (status === 'cancelled' || status === 'refunded') continue;
+
+        const ownerId =
+          role === 'healer'
+            ? d.healerId || d.hostId || d.healer_id || null
+            : d.seekerId || d.seeker_id || d.userId || null;
+        if (!ownerId) continue;
+
+        const amount = toNumber(d.amount || d.totalAmount || d.price || d.paymentAmount, 0);
+        if (amount <= 0) continue;
+
+        totals.set(ownerId, (totals.get(ownerId) || 0) + amount);
+      }
+    }
+  } catch (err) {
+    console.warn(`⚠️ Could not aggregate booking totals for ${role}s:`, err?.message || err);
+  }
+  return totals;
+};
+
 const listHealers = async (req, res) => {
   try {
-    const docs = await listProfilesByRole('healer');
+    const db = getDatabase();
+    if (!db) throw new Error('Database not initialized');
+
     const search = String(req.query.q || '').toLowerCase().trim();
     const requestedStatus = String(req.query.status || '').trim();
     const requestedSubscription = String(req.query.subscription || '').trim();
@@ -368,34 +438,49 @@ const listHealers = async (req, res) => {
     const startDate = req.query.startDate;
     const endDate = req.query.endDate;
 
-    let startIso = null;
-    let endIso = null;
-    if (startDate) {
-      const start = new Date(startDate);
-      start.setUTCHours(0, 0, 0, 0);
-      startIso = start.toISOString();
+    const startParsed = parseDateBoundary(startDate, false);
+    if (!startParsed.valid) {
+      return res.status(400).json({ success: false, error: 'Invalid startDate parameter' });
     }
-    if (endDate) {
-      const end = new Date(endDate);
-      end.setUTCHours(23, 59, 59, 999);
-      endIso = end.toISOString();
+    const endParsed = parseDateBoundary(endDate, true);
+    if (!endParsed.valid) {
+      return res.status(400).json({ success: false, error: 'Invalid endDate parameter' });
     }
 
-    const allHealers = docs.map(mapHealerListItem);
+    const minPriceParsed = parsePriceParam(req.query.minPrice);
+    if (!minPriceParsed.valid) {
+      return res.status(400).json({ success: false, error: 'Invalid minPrice parameter' });
+    }
+    const maxPriceParsed = parsePriceParam(req.query.maxPrice);
+    if (!maxPriceParsed.valid) {
+      return res.status(400).json({ success: false, error: 'Invalid maxPrice parameter' });
+    }
 
-    const inRange = allHealers.filter(item => {
-      if (!startIso && !endIso) return true;
-      if (!item.joinedDate) return false;
-      const joined = item.joinedDate;
-      return (!startIso || joined >= startIso) && (!endIso || joined <= endIso);
+    const [docs, earningsByHealer] = await Promise.all([
+      listProfilesByRole('healer'),
+      aggregateBookingTotalsByRole(db, 'healer'),
+    ]);
+
+    const allHealers = docs.map((d) => mapHealerListItem(d, earningsByHealer.get(d.id) || 0));
+
+    const inRange = allHealers.filter((item) => {
+      if (startParsed.ms === null && endParsed.ms === null) return true;
+      const joinedMs = parseJoinedDateMs(item.joinedDate);
+      if (joinedMs === null) return false;
+      return (startParsed.ms === null || joinedMs >= startParsed.ms) && (endParsed.ms === null || joinedMs <= endParsed.ms);
     });
     const newSignupsInRange = inRange.length;
 
+    const normalizedStatus = requestedStatus.toLowerCase();
+    const normalizedSubscription = requestedSubscription.toLowerCase();
+
     const results = inRange
       .filter((item) => matchesSearch(item, search))
-      .filter((item) => !requestedStatus || item.status === requestedStatus)
-      .filter((item) => !requestedSubscription || item.subscription === requestedSubscription)
+      .filter((item) => !normalizedStatus || item.status.toLowerCase() === normalizedStatus)
+      .filter((item) => !normalizedSubscription || item.subscription.toLowerCase() === normalizedSubscription)
       .filter((item) => !requestedVerificationStatus || requestedVerificationStatus === 'all' || item.verificationStatus === requestedVerificationStatus)
+      .filter((item) => minPriceParsed.num === null || item.totalEarned >= minPriceParsed.num)
+      .filter((item) => maxPriceParsed.num === null || item.totalEarned <= maxPriceParsed.num)
       .sort((a, b) => a.name.localeCompare(b.name));
 
     const totalCountInRange = results.length;
@@ -411,6 +496,8 @@ const listHealers = async (req, res) => {
         subscription: requestedSubscription || '',
         startDate: startDate || '',
         endDate: endDate || '',
+        minPrice: req.query.minPrice ?? '',
+        maxPrice: req.query.maxPrice ?? '',
       },
     });
   } catch (error) {
@@ -421,39 +508,55 @@ const listHealers = async (req, res) => {
 
 const listSeekers = async (req, res) => {
   try {
-    const docs = await listProfilesByRole('seeker');
+    const db = getDatabase();
+    if (!db) throw new Error('Database not initialized');
+
     const search = String(req.query.q || '').toLowerCase().trim();
     const requestedStatus = String(req.query.status || '').trim();
     const startDate = req.query.startDate;
     const endDate = req.query.endDate;
 
-    let startIso = null;
-    let endIso = null;
-    if (startDate) {
-      const start = new Date(startDate);
-      start.setUTCHours(0, 0, 0, 0);
-      startIso = start.toISOString();
+    const startParsed = parseDateBoundary(startDate, false);
+    if (!startParsed.valid) {
+      return res.status(400).json({ success: false, error: 'Invalid startDate parameter' });
     }
-    if (endDate) {
-      const end = new Date(endDate);
-      end.setUTCHours(23, 59, 59, 999);
-      endIso = end.toISOString();
+    const endParsed = parseDateBoundary(endDate, true);
+    if (!endParsed.valid) {
+      return res.status(400).json({ success: false, error: 'Invalid endDate parameter' });
     }
+
+    const minPriceParsed = parsePriceParam(req.query.minPrice);
+    if (!minPriceParsed.valid) {
+      return res.status(400).json({ success: false, error: 'Invalid minPrice parameter' });
+    }
+    const maxPriceParsed = parsePriceParam(req.query.maxPrice);
+    if (!maxPriceParsed.valid) {
+      return res.status(400).json({ success: false, error: 'Invalid maxPrice parameter' });
+    }
+
+    const [docs, spentBySeeker] = await Promise.all([
+      listProfilesByRole('seeker'),
+      aggregateBookingTotalsByRole(db, 'seeker'),
+    ]);
 
     const authNameMap = await getAuthDisplayNamesByUids(docs.map((d) => d.id));
-    const allSeekers = docs.map((d) => mapSeekerListItem(d, authNameMap.get(d.id) || null));
+    const allSeekers = docs.map((d) => mapSeekerListItem(d, authNameMap.get(d.id) || null, spentBySeeker.get(d.id) || 0));
 
-    const inRange = allSeekers.filter(item => {
-      if (!startIso && !endIso) return true;
-      if (!item.joinedDate) return false;
-      const joined = item.joinedDate;
-      return (!startIso || joined >= startIso) && (!endIso || joined <= endIso);
+    const inRange = allSeekers.filter((item) => {
+      if (startParsed.ms === null && endParsed.ms === null) return true;
+      const joinedMs = parseJoinedDateMs(item.joinedDate);
+      if (joinedMs === null) return false;
+      return (startParsed.ms === null || joinedMs >= startParsed.ms) && (endParsed.ms === null || joinedMs <= endParsed.ms);
     });
     const newSignupsInRange = inRange.length;
 
+    const normalizedStatus = requestedStatus.toLowerCase();
+
     const results = inRange
       .filter((item) => matchesSearch(item, search))
-      .filter((item) => !requestedStatus || item.status === requestedStatus)
+      .filter((item) => !normalizedStatus || item.status.toLowerCase() === normalizedStatus)
+      .filter((item) => minPriceParsed.num === null || item.totalSpent >= minPriceParsed.num)
+      .filter((item) => maxPriceParsed.num === null || item.totalSpent <= maxPriceParsed.num)
       .sort((a, b) => a.name.localeCompare(b.name));
 
     const totalCountInRange = results.length;
@@ -468,6 +571,8 @@ const listSeekers = async (req, res) => {
         status: requestedStatus || '',
         startDate: startDate || '',
         endDate: endDate || '',
+        minPrice: req.query.minPrice ?? '',
+        maxPrice: req.query.maxPrice ?? '',
       },
     });
   } catch (error) {
