@@ -658,6 +658,7 @@ const getHealerDetail = async (req, res) => {
       });
 
     const verificationStatus = getHealerVerificationStatus(profile);
+    const verificationHistory = buildHealerVerificationHistory(profile);
     const result = {
       id,
       role: 'healer',
@@ -669,6 +670,7 @@ const getHealerDetail = async (req, res) => {
       verificationSubmittedAt: toIsoOrNull(profile.healer_verification_submitted_at || profile.verification_submitted_at),
       verifiedAt: toIsoOrNull(profile.healer_verified_at || profile.verified_at),
       verificationReason: profile.healer_verification_reason || profile.verification_reason || null,
+      verificationHistory,
       subscription: profile.subscription_type === 'premium' || profile.is_premium === true ? 'Premium' : 'Free',
       totalEarned: totalEarnedFromBookings || toNumber(profile.total_earned || profile.earnings_total || profile.totalEarnings || profile.total_income, 0),
       pendingPayout: toNumber(profile.pending_payout || profile.pendingPayout || profile.pending_balance, 0),
@@ -752,6 +754,11 @@ const updateUserSuspension = (targetRole) => async (req, res) => {
 
     if (typeof suspended !== 'boolean') {
       return res.status(400).json({ success: false, error: 'suspended boolean is required' });
+    }
+
+    const cleanReason = typeof reason === 'string' && reason.trim() ? reason.trim() : null;
+    if (targetRole === 'healer' && suspended && !cleanReason) {
+      return res.status(400).json({ success: false, error: 'A reason is required when suspending a healer account.' });
     }
 
     const profileRef = doc(db, PROFILES_COLLECTION, id);
@@ -868,6 +875,11 @@ const updateUserSoftDelete = (targetRole) => async (req, res) => {
 
     if (typeof deleted !== 'boolean') {
       return res.status(400).json({ success: false, error: 'deleted boolean is required' });
+    }
+
+    const cleanReason = typeof reason === 'string' && reason.trim() ? reason.trim() : null;
+    if (targetRole === 'healer' && deleted && !cleanReason) {
+      return res.status(400).json({ success: false, error: 'A reason is required when deleting a healer account.' });
     }
 
     const profileRef = doc(db, PROFILES_COLLECTION, id);
@@ -1296,6 +1308,139 @@ const listAuthUsers = async (req, res) => {
   }
 };
 
+const buildHealerVerificationHistory = (profile = {}) => {
+  if (Array.isArray(profile.healer_verification_history) && profile.healer_verification_history.length > 0) {
+    return [...profile.healer_verification_history]
+      .filter((entry) => entry && typeof entry === 'object')
+      .map((entry) => ({
+        status: String(entry.status || 'unverified'),
+        action: String(entry.action || 'updated'),
+        timestamp: toIsoOrNull(entry.timestamp),
+        actorRole: entry.actorRole === 'healer' ? 'healer' : 'admin',
+        actorEmail: entry.actorEmail || null,
+        actorId: entry.actorId || null,
+        reason: entry.reason || null,
+      }))
+      .sort((a, b) => toTimestampMs(b.timestamp) - toTimestampMs(a.timestamp));
+  }
+
+  // Fallback synthesis from legacy timestamp fields for profiles without history array yet
+  const synthetic = [];
+  const submittedAt = toIsoOrNull(profile.healer_verification_submitted_at || profile.verification_submitted_at);
+  const verifiedAt = toIsoOrNull(profile.healer_verified_at || profile.verified_at);
+  const unverifiedAt = toIsoOrNull(profile.healer_unverified_at);
+  const currentStatus = getHealerVerificationStatus(profile);
+  const currentReason = profile.healer_verification_reason || profile.verification_reason || null;
+
+  if (submittedAt) {
+    synthetic.push({
+      status: 'pending_review',
+      action: 'submitted',
+      timestamp: submittedAt,
+      actorRole: 'healer',
+      actorEmail: profile.email || profile.contact_email || null,
+      actorId: null,
+      reason: null,
+    });
+  }
+  if (verifiedAt) {
+    synthetic.push({
+      status: 'verified',
+      action: 'approved',
+      timestamp: verifiedAt,
+      actorRole: 'admin',
+      actorEmail: null,
+      actorId: null,
+      reason: currentStatus === 'verified' ? currentReason : null,
+    });
+  }
+  if (unverifiedAt) {
+    synthetic.push({
+      status: currentStatus === 'rejected' ? 'rejected' : 'unverified',
+      action: currentStatus === 'rejected' ? 'rejected' : 'revoked',
+      timestamp: unverifiedAt,
+      actorRole: 'admin',
+      actorEmail: null,
+      actorId: null,
+      reason: currentStatus !== 'verified' ? currentReason : null,
+    });
+  }
+
+  return synthetic.sort((a, b) => toTimestampMs(b.timestamp) - toTimestampMs(a.timestamp));
+};
+
+const sendAdminHealerVerificationSubmittedEmail = async ({ db, healerId, name, email, credentialsCount, submittedAt }) => {
+  try {
+    const transporter = getEmailTransporter();
+    if (!transporter || !process.env.EMAIL_USER) {
+      return { emailSent: false, emailError: 'Email service not configured' };
+    }
+
+    let customAdminEmail = null;
+    try {
+      const settingsSnap = await getDoc(doc(db, 'settings', 'app_config'));
+      if (settingsSnap.exists()) {
+        const settingsData = settingsSnap.data() || {};
+        customAdminEmail = settingsData.welcome_emails?.admin_email || settingsData.admin_email || null;
+      }
+    } catch (settingsErr) {
+      console.warn('⚠️ Could not load admin email setting from DB:', settingsErr?.message || settingsErr);
+    }
+
+    const adminEmail =
+      (customAdminEmail && String(customAdminEmail).trim()) ||
+      process.env.ADMIN_NOTIFICATION_EMAIL ||
+      process.env.ADMIN_EMAIL ||
+      process.env.OWNER_EMAIL ||
+      process.env.NOTIFICATION_EMAIL ||
+      process.env.EMAIL_USER;
+
+    if (!adminEmail) {
+      return { emailSent: false, emailError: 'Admin recipient email not configured' };
+    }
+
+    const fromEmail = process.env.EMAIL_USER;
+    const adminConsoleUrl = (process.env.ADMIN_CONSOLE_URL || 'https://admin.ultrahealers.com').replace(/\/+$/, '');
+    const reviewUrl = `${adminConsoleUrl}/users/healers/${encodeURIComponent(healerId)}`;
+    const healerName = name || email || healerId;
+    const escapedName = String(healerName).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const escapedEmail = String(email || 'Not provided').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const submittedFormatted = submittedAt ? new Date(submittedAt).toUTCString() : new Date().toUTCString();
+
+    const subject = `Healer Verification Request: ${healerName}`;
+    const html = `
+      <div style="font-family:Arial,Helvetica,sans-serif;max-width:580px;margin:0 auto;padding:24px;color:#1e293b;">
+        <h2 style="margin:0 0 14px;color:#0f172a;font-size:20px;">New Healer Verification Submission</h2>
+        <p style="margin:0 0 16px;color:#334155;line-height:1.6;">A healer has submitted their profile and credentials for verification review.</p>
+        <div style="margin:16px 0;padding:14px 16px;background:#f8fafc;border-left:4px solid #01A3B4;border-radius:6px;color:#334155;font-size:14px;line-height:1.7;">
+          <strong>Healer:</strong> ${escapedName}<br/>
+          <strong>Email:</strong> ${escapedEmail}<br/>
+          <strong>Credentials Uploaded:</strong> ${credentialsCount}<br/>
+          <strong>Submitted:</strong> ${submittedFormatted}
+        </div>
+        <p style="margin:22px 0;">
+          <a href="${reviewUrl}" style="display:inline-block;background-color:#01A3B4;color:#ffffff;text-decoration:none;padding:12px 22px;border-radius:8px;font-weight:600;font-size:14px;">Review Healer Profile</a>
+        </p>
+        <p style="margin:20px 0 0;color:#64748b;font-size:13px;">UltraHealers Admin Notifications</p>
+      </div>
+    `;
+    const text = `New Healer Verification Submission\n\nHealer: ${healerName}\nEmail: ${email || 'Not provided'}\nCredentials Uploaded: ${credentialsCount}\nSubmitted: ${submittedFormatted}\n\nReview Healer Profile: ${reviewUrl}`;
+
+    await transporter.sendMail({
+      from: `UltraHealers <${fromEmail}>`,
+      replyTo: fromEmail,
+      to: adminEmail,
+      subject,
+      text,
+      html,
+    });
+    return { emailSent: true, emailError: null };
+  } catch (err) {
+    console.warn('⚠️ Failed to send admin verification submission alert:', err?.message || err);
+    return { emailSent: false, emailError: err?.message || 'Failed to send admin alert' };
+  }
+};
+
 const sendHealerVerificationStatusEmail = async ({ email, name, status, reason }) => {
   if (!email) return { emailSent: false, emailError: 'No recipient email' };
   try {
@@ -1399,9 +1544,10 @@ const submitHealerVerification = async (req, res) => {
     }
 
     const nowIso = new Date().toISOString();
-    const hasCredentials =
-      (Array.isArray(profile.credentials) && profile.credentials.length > 0) ||
-      (Array.isArray(profile.licenses) && profile.licenses.length > 0);
+    const credentialsCount =
+      (Array.isArray(profile.credentials) ? profile.credentials.length : 0) +
+      (Array.isArray(profile.licenses) ? profile.licenses.length : 0);
+    const hasCredentials = credentialsCount > 0;
 
     if (!hasCredentials) {
       return res.status(400).json({
@@ -1410,11 +1556,39 @@ const submitHealerVerification = async (req, res) => {
       });
     }
 
+    const existingHistory = Array.isArray(profile.healer_verification_history)
+      ? profile.healer_verification_history
+      : [];
+    const healerEmail =
+      req.authUser?.email || profile.email || profile.contact_email || profile.user_email || profile.userEmail || null;
+    const nextHistory = [
+      ...existingHistory,
+      {
+        status: 'pending_review',
+        action: 'submitted',
+        timestamp: nowIso,
+        actorRole: 'healer',
+        actorEmail: healerEmail,
+        actorId: req.authUser?.uid || id,
+        reason: null,
+      },
+    ];
+
     await updateDoc(profileRef, {
       healer_verification_status: 'pending_review',
       healer_verification_submitted_at: nowIso,
       healer_verification_reason: null,
+      healer_verification_history: nextHistory,
       updated_at: nowIso,
+    });
+
+    const adminAlertResult = await sendAdminHealerVerificationSubmittedEmail({
+      db,
+      healerId: id,
+      name: fullNameFromProfile(profile, ''),
+      email: healerEmail,
+      credentialsCount,
+      submittedAt: nowIso,
     });
 
     return res.json({
@@ -1425,6 +1599,7 @@ const submitHealerVerification = async (req, res) => {
         verificationStatus: 'pending_review',
         submittedAt: nowIso,
         hasCredentials,
+        adminNotified: adminAlertResult.emailSent,
       },
     });
   } catch (error) {
@@ -1473,12 +1648,37 @@ const updateUserVerification = (targetRole) => async (req, res) => {
         });
       }
 
+      const existingHistory = Array.isArray(profile.healer_verification_history)
+        ? profile.healer_verification_history
+        : [];
+      const historyAction =
+        nextStatus === 'verified'
+          ? 'approved'
+          : nextStatus === 'rejected'
+            ? 'rejected'
+            : nextStatus === 'pending_review'
+              ? 'submitted'
+              : 'revoked';
+      const nextHistory = [
+        ...existingHistory,
+        {
+          status: nextStatus,
+          action: historyAction,
+          timestamp: updatedAt,
+          actorRole: 'admin',
+          actorEmail: req.adminUser?.email || req.authUser?.email || null,
+          actorId: req.adminUser?.uid || req.authUser?.uid || null,
+          reason: cleanReason,
+        },
+      ];
+
       // Role-scoped healer verification: never mutate shared seeker/email verification fields
       await updateDoc(profileRef, {
         healer_verification_status: nextStatus,
         healer_verified_at: isVerified ? updatedAt : null,
         healer_unverified_at: isVerified ? null : updatedAt,
         healer_verification_reason: cleanReason,
+        healer_verification_history: nextHistory,
         updated_at: updatedAt,
       });
 
@@ -1509,6 +1709,10 @@ const updateUserVerification = (targetRole) => async (req, res) => {
           verified: isVerified,
           verificationStatus: nextStatus,
           reason: cleanReason,
+          verificationHistory: buildHealerVerificationHistory({
+            ...profile,
+            healer_verification_history: nextHistory,
+          }),
           emailSent: emailResult.emailSent,
           emailError: emailResult.emailError,
           updatedAt,
