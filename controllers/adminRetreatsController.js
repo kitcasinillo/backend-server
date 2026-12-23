@@ -143,15 +143,16 @@ const computeDerivedRetreat = (base, enrollments) => {
 };
 
 const loadActiveBookingsForRetreat = async (db, retreatId) => {
-  const [bookingsSnap, retreatBookingsSnap] = await Promise.all([
+  const [bookingsSnap, byRetreatListingIdSnap, byRetreatIdSnap] = await Promise.all([
     getDocs(query(collection(db, BOOKINGS_COLLECTION), where('listingId', '==', retreatId))),
     getDocs(query(collection(db, RETREAT_BOOKINGS_COLLECTION), where('retreatListingId', '==', retreatId))),
+    getDocs(query(collection(db, RETREAT_BOOKINGS_COLLECTION), where('retreatId', '==', retreatId))),
   ]);
 
   const seen = new Set();
   const activeBookings = [];
 
-  for (const docSnap of [...bookingsSnap.docs, ...retreatBookingsSnap.docs]) {
+  for (const docSnap of [...bookingsSnap.docs, ...byRetreatListingIdSnap.docs, ...byRetreatIdSnap.docs]) {
     if (seen.has(docSnap.id)) continue;
     seen.add(docSnap.id);
     const data = docSnap.data() || {};
@@ -168,11 +169,34 @@ const listAdminRetreats = async (req, res) => {
     const db = getDatabase();
     if (!db) return res.status(500).json({ success: false, error: 'Database not initialized' });
 
-    const [profileMap, retreatSnap, bookings] = await Promise.all([
+    const [profileMap, retreatSnap, bookings, retreatBookingsSnap] = await Promise.all([
       loadProfiles(db),
       getDocs(query(collection(db, RETREAT_LISTINGS_COLLECTION), limit(300))),
       loadRetreatBookings(db),
+      getDocs(query(collection(db, RETREAT_BOOKINGS_COLLECTION), limit(800))).catch(() => ({ docs: [] })),
     ]);
+
+    const activeBookingIdsByRetreat = new Map();
+    const recordActiveBooking = (retreatId, bookingId) => {
+      if (!retreatId || !bookingId) return;
+      if (!activeBookingIdsByRetreat.has(retreatId)) {
+        activeBookingIdsByRetreat.set(retreatId, new Set());
+      }
+      activeBookingIdsByRetreat.get(retreatId).add(bookingId);
+    };
+
+    for (const booking of bookings) {
+      if (booking.listingId && isActiveOrUnfinishedBooking(booking)) {
+        recordActiveBooking(booking.listingId, booking.id);
+      }
+    }
+    for (const docSnap of retreatBookingsSnap.docs || []) {
+      const data = docSnap.data() || {};
+      const retreatId = data.retreatListingId || data.retreatId || data.listingId || null;
+      if (retreatId && isActiveOrUnfinishedBooking(data)) {
+        recordActiveBooking(retreatId, docSnap.id);
+      }
+    }
 
     const enrollmentsByRetreat = groupEnrollmentsByRetreat(bookings, profileMap);
     const search = String(req.query.search || '').trim().toLowerCase();
@@ -186,7 +210,13 @@ const listAdminRetreats = async (req, res) => {
     const allDerivedRetreats = retreatSnap.docs.map((docSnap) => {
       const base = buildRetreatBase(docSnap.id, docSnap.data() || {}, profileMap);
       const enrollments = enrollmentsByRetreat.get(docSnap.id) || [];
-      return computeDerivedRetreat(base, enrollments);
+      const derived = computeDerivedRetreat(base, enrollments);
+      const activeBookingCount = activeBookingIdsByRetreat.get(docSnap.id)?.size || 0;
+      return {
+        ...derived,
+        activeBookingCount,
+        canDelete: activeBookingCount === 0 && derived.status !== 'deleted',
+      };
     });
 
     const retreats = allDerivedRetreats
@@ -428,6 +458,7 @@ const deleteAdminRetreat = async (req, res) => {
       is_deleted: true,
       deleted_at: nowIso,
       deleted_by: deletedBy || null,
+      deleted_by_role: 'admin',
       deleted_reason: reason || null,
       updatedAt: nowIso,
       updated_at: nowIso,
@@ -441,6 +472,7 @@ const deleteAdminRetreat = async (req, res) => {
         previousStatus,
         deletedAt: nowIso,
         deletedBy: deletedBy || null,
+        deletedByRole: 'admin',
         deletedReason: reason || null,
       },
     });
@@ -485,6 +517,7 @@ const restoreAdminRetreat = async (req, res) => {
       is_deleted: false,
       deleted_at: null,
       deleted_by: null,
+      deleted_by_role: null,
       deleted_reason: null,
       previous_status: null,
       restored_at: nowIso,
