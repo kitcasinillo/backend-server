@@ -1403,6 +1403,13 @@ const submitHealerVerification = async (req, res) => {
       (Array.isArray(profile.credentials) && profile.credentials.length > 0) ||
       (Array.isArray(profile.licenses) && profile.licenses.length > 0);
 
+    if (!hasCredentials) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please upload at least one credential or license in Edit Profile before submitting for verification.',
+      });
+    }
+
     await updateDoc(profileRef, {
       healer_verification_status: 'pending_review',
       healer_verification_submitted_at: nowIso,
@@ -1459,6 +1466,13 @@ const updateUserVerification = (targetRole) => async (req, res) => {
     const cleanReason = typeof reason === 'string' && reason.trim() ? reason.trim() : null;
 
     if (targetRole === 'healer') {
+      if ((nextStatus === 'rejected' || nextStatus === 'unverified') && !cleanReason) {
+        return res.status(400).json({
+          success: false,
+          error: 'A reason is required when rejecting or revoking healer verification.',
+        });
+      }
+
       // Role-scoped healer verification: never mutate shared seeker/email verification fields
       await updateDoc(profileRef, {
         healer_verification_status: nextStatus,
